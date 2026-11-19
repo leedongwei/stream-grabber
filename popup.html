@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <strong>Stream Grabber</strong>
+      <button id="clear" class="ghost" title="Forget detected streams for this tab">Clear</button>
+    </header>
+    <main id="list"></main>
+    <p id="empty" class="empty">
+      No HLS streams detected yet.
+    </p>
+    <div id="toast" hidden></div>
+    <script src="util.js"></script>
+    <script src="dom.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

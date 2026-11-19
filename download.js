@@ -1,0 +1,460 @@
+/* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, measureSize, summarize, nameFromUrl, safeName,
+   fmtBytes, fmtDur, fmtSize, shortError, setRefererRule, removeRule, checkRemuxable, createMp4Writer */
+const params = new URLSearchParams(location.search);
+const sourceUrl = params.get('url');
+const referer = params.get('referer') || '';
+const pageTitle = params.get('title') || '';
+
+let master = null; // parsed master playlist, if any
+let rootMedia = null; // parsed media playlist when the source isn't a master
+let current = null; // { url, media, variant, first, remux: Promise<{ok, reason}|null> }
+let prepareToken = 0;
+let controller = null;
+let ruleId = null;
+let nameTouched = false;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(msg, className = '') {
+  $('#log').append(el('div', { className, textContent: `[${new Date().toLocaleTimeString()}] ${msg}` }));
+  $('#log').scrollTop = $('#log').scrollHeight;
+}
+
+// Send the page's Referer/Origin on this tab's requests (many CDNs require it).
+async function installHeaderRule() {
+  if (!referer) return;
+  try {
+    const tab = await chrome.tabs.getCurrent();
+    if (!tab) return;
+    ruleId = 100000 + tab.id;
+    await setRefererRule(ruleId, referer, { tabIds: [tab.id], initiatorDomains: [chrome.runtime.id], resourceTypes: ['xmlhttprequest'] });
+  } catch (e) {
+    log('Could not set Referer header: ' + shortError(e), 'warn');
+  }
+}
+
+addEventListener('pagehide', () => ruleId != null && removeRule(ruleId));
+
+// ---------------------------------------------------------------------------
+// Networking
+// ---------------------------------------------------------------------------
+// Every attempt has its own time limit, so a server that never answers can't
+// stall the page. Playlists get a short limit and few retries; segments more.
+async function fetchBytes(url, range, signal, { timeout = 30000, attempts = 5 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const headers = {};
+      const rh = rangeHeader(range);
+      if (rh) headers.Range = rh;
+      const limit = AbortSignal.timeout(timeout);
+      const res = await fetch(url, { headers, credentials: 'include', signal: signal ? AbortSignal.any([signal, limit]) : limit });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      let data = new Uint8Array(await res.arrayBuffer());
+      // Server ignored the Range header and sent the whole file.
+      if (range && res.status === 200 && data.byteLength > range.length) {
+        data = data.subarray(range.offset, range.offset + range.length);
+      }
+      return data;
+    } catch (e) {
+      if (signal?.aborted || attempt >= attempts) throw e;
+      log(`Retry ${attempt} for ${url.split('?')[0].split('/').pop()}: ${shortError(e)}`, 'warn');
+      await sleep(600 * attempt);
+    }
+  }
+}
+
+const loadPlaylist = async (url) =>
+  parseM3U8(new TextDecoder().decode(await fetchBytes(url, null, undefined, { timeout: 8000, attempts: 2 })), url);
+
+function keyLoader(signal) {
+  const keys = new Map();
+  return (url) => {
+    if (!keys.has(url)) {
+      keys.set(url, fetchBytes(url, null, signal).then((raw) => crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['decrypt'])));
+    }
+    return keys.get(url);
+  };
+}
+
+async function segmentData(seg, getKey, signal) {
+  const data = await fetchBytes(seg.url, seg.range, signal);
+  if (seg.key?.method !== 'AES-128') return data;
+  const key = await getKey(seg.key.url);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivFor(seg.key, seg.seq) }, key, data));
+}
+
+// Fetch the first segment and see whether it can be remuxed to MP4.
+async function remuxCheck(media) {
+  if (guessExt(media) !== 'ts' || !media.segments.length) return { first: null, result: null };
+  const first = await segmentData(media.segments[0], keyLoader(), undefined);
+  return { first, result: checkRemuxable(first) };
+}
+
+// ---------------------------------------------------------------------------
+// Output sinks
+// ---------------------------------------------------------------------------
+async function diskSink(filename, ext) {
+  const handle = await showSaveFilePicker({ suggestedName: filename, types: [{ description: 'Video', accept: { 'application/octet-stream': ['.' + ext] } }] });
+  const w = await handle.createWritable();
+  return {
+    label: handle.name,
+    write: (u8) => w.write(u8),
+    // Overwrite bytes already written (used for the MP4 header patch).
+    writeAt: (position, u8) => w.write({ type: 'write', position, data: u8 }),
+    close: () => w.close(),
+    abort: () => w.abort().catch(() => {}),
+  };
+}
+
+function memorySink(filename) {
+  const parts = [];
+  const starts = [];
+  let size = 0;
+  return {
+    label: filename,
+    write: (u8) => {
+      starts.push(size);
+      parts.push(u8);
+      size += u8.length;
+    },
+    writeAt: (position, u8) => {
+      const i = starts.indexOf(position);
+      if (i < 0 || parts[i].length !== u8.length) throw new Error('writeAt must replace a whole earlier write');
+      parts[i] = u8;
+    },
+    close: async () => {
+      const url = URL.createObjectURL(new Blob(parts));
+      await chrome.downloads.download({ url, filename, saveAs: false });
+    },
+    abort: () => (parts.length = 0),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Segment download
+// ---------------------------------------------------------------------------
+async function downloadMedia(media, writer, label, signal, first) {
+  const segs = media.segments;
+  const total = segs.length;
+  const conc = Math.max(1, Math.min(16, Number($('#conc').value) || 6));
+  const getKey = keyLoader(signal);
+  const maps = new Map();
+  const results = new Array(total);
+  let next = 0;
+  let written = 0;
+  let done = 0;
+  let bytes = 0;
+  let lastMap = '';
+  let writeChain = Promise.resolve();
+  let writeError = null;
+  const t0 = performance.now();
+
+  function progress() {
+    const secs = (performance.now() - t0) / 1000;
+    $('#progress').value = done / total;
+    $('#stats').textContent = `${label}: ${done}/${total} segments · ${fmtBytes(bytes)} · ${fmtBytes(bytes / Math.max(secs, 0.001))}/s`;
+  }
+
+  async function flush() {
+    while (written < total && results[written]) {
+      const id = mapId(segs[written].map);
+      if (id && id !== lastMap) {
+        await writer.write(maps.get(id));
+        lastMap = id;
+      }
+      await writer.write(results[written]);
+      results[written] = null;
+      written++;
+    }
+  }
+
+  function store(i, data) {
+    results[i] = data;
+    done++;
+    bytes += data.byteLength;
+    progress();
+    writeChain = writeChain.then(flush).catch((e) => {
+      writeError = writeError || e; // e.g. disk full: stop the workers right away
+    });
+  }
+
+  // Init segments (fMP4) are fetched up front.
+  for (const s of segs) {
+    const id = mapId(s.map);
+    if (id && !maps.has(id)) maps.set(id, await fetchBytes(s.map.url, s.map.range, signal));
+  }
+
+  if (first && total) {
+    next = 1;
+    store(0, first);
+  }
+
+  async function worker() {
+    while (next < total) {
+      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      if (writeError) throw writeError;
+      // Don't run too far ahead of the writer (keeps memory bounded).
+      if (next - written > conc * 8) {
+        await sleep(50);
+        continue;
+      }
+      const i = next++;
+      store(i, await segmentData(segs[i], getKey, signal));
+    }
+  }
+
+  progress();
+  await Promise.all(Array.from({ length: Math.min(conc, total) }, worker));
+  await writeChain;
+  if (writeError) throw writeError;
+  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  await writer.close();
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+const span = (textContent, className = '') => el('span', { textContent, className });
+
+function renderInfo(media, size) {
+  const s = summarize(media);
+  const v = current?.variant;
+  // With a quality dropdown, the resolution is already in the selected option.
+  const inDropdown = !!master;
+  const facts = el(
+    'div',
+    { className: 'facts' },
+    !inDropdown && v?.resolution && span(v.resolution.replace('x', '×'), 'pill'),
+    span(s.live ? 'Live' : fmtDur(s.duration)),
+    span(size === undefined ? 'measuring size…' : fmtSize(size) || 'size unknown'),
+    span(`${s.segments} segments`),
+    s.encrypted && span('AES-128 (decrypted while downloading)')
+  );
+  $('#info').replaceChildren(
+    ...[
+      facts,
+      s.live && span('Live stream: only the segments currently listed will be downloaded.', 'warn'),
+      s.drm && span(`Uses ${s.drm} encryption (DRM), which can't be downloaded.`, 'err'),
+    ].filter(Boolean)
+  );
+}
+
+function showLoadError(e) {
+  const msg = "Couldn't load playlist: " + shortError(e);
+  $('#info').textContent = msg;
+  $('#fmtNote').textContent = '';
+  log(msg, 'err');
+}
+
+function setFormat(state) {
+  const box = $('#toMp4');
+  const note = $('#fmtNote');
+  $('#mp4Label').hidden = false;
+  box.disabled = true;
+  if (state.kind === 'checking') {
+    note.textContent = 'Checking stream…';
+  } else if (state.kind === 'native') {
+    $('#mp4Label').hidden = true;
+    note.textContent = `Saved as .${state.ext} (the stream is already in this format).`;
+  } else if (state.kind === 'ok') {
+    box.disabled = false;
+    note.textContent = '';
+  } else if (state.kind === 'no') {
+    box.checked = false;
+    note.textContent = `Can't convert this stream (${state.reason}); it will be saved as .ts. Convert afterwards with: ffmpeg -i file.ts -c copy file.mp4`;
+  }
+}
+
+// Default file name: title from the manifest > page title > a readable URL path segment.
+function pickName(media) {
+  const name = [master?.title, media.title, pageTitle, nameFromUrl(sourceUrl), current?.url && nameFromUrl(current.url)]
+    .filter(Boolean)
+    .map(safeName)
+    .find((n) => n !== 'video');
+  if (!nameTouched) $('#name').value = name || 'video';
+  $('#heading').textContent = $('#heading').title = $('#name').value;
+}
+
+// Only what the master playlist itself states about each quality.
+function variantLabel(v) {
+  const bw = v.avgBandwidth || v.bandwidth;
+  return [v.resolution, v.frameRate ? Math.round(v.frameRate) + ' fps' : '', bw ? Math.round(bw / 1000) + ' kbps' : '']
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function updateAudioOptions() {
+  const sel = $('#audio');
+  sel.replaceChildren();
+  $('#audioRow').hidden = true;
+  if (!master) return;
+  const v = master.variants[Number($('#variant').value)];
+  const tracks = master.media.filter((m) => m.type === 'AUDIO' && m.url && m.groupId === v.audio);
+  if (!tracks.length) return;
+  sel.append(new Option('— Skip audio —', ''));
+  tracks.forEach((t, i) => sel.append(new Option(`${t.name}${t.language ? ' (' + t.language + ')' : ''}`, String(i), false, t.isDefault)));
+  if (!tracks.some((t) => t.isDefault)) sel.value = '0';
+  sel._tracks = tracks;
+  $('#audioRow').hidden = false;
+}
+
+async function prepareSelected() {
+  const token = ++prepareToken;
+  const variant = master ? master.variants[Number($('#variant').value)] : null;
+  const url = variant ? variant.url : sourceUrl;
+  $('#start').disabled = true;
+  $('#info').textContent = 'Loading playlist…';
+  setFormat({ kind: 'checking' });
+  updateAudioOptions();
+  try {
+    const media = master ? await loadPlaylist(url) : rootMedia;
+    if (token !== prepareToken) return;
+    if (media.type !== 'media') throw new Error('Expected a media playlist');
+
+    current = { url, media, variant, first: null, remux: null };
+    log(`Loaded ${variant?.resolution ? variant.resolution + ' ' : ''}playlist: ${media.segments.length} segments, ${fmtDur(media.duration)}.`);
+    renderInfo(media, undefined);
+    pickName(media);
+    $('#start').disabled = !!summarize(media).drm || !media.segments.length;
+
+    const bw = variant ? variant.avgBandwidth || variant.bandwidth : 0;
+    measureSize(media, bw).then((size) => token === prepareToken && renderInfo(media, size));
+
+    const ext = guessExt(media);
+    if (ext !== 'ts') {
+      setFormat({ kind: 'native', ext });
+      current.remux = Promise.resolve(null);
+    } else {
+      current.remux = remuxCheck(media)
+        .then(({ first, result }) => {
+          if (token !== prepareToken) return result;
+          current.first = first;
+          setFormat(result.ok ? { kind: 'ok' } : { kind: 'no', reason: result.reason });
+          return result;
+        })
+        .catch((e) => {
+          if (token === prepareToken) setFormat({ kind: 'no', reason: e.message });
+          return { ok: false, reason: e.message };
+        });
+    }
+  } catch (e) {
+    if (token === prepareToken) showLoadError(e);
+  }
+}
+
+// Picks the output writer: TS → MP4 when possible and wanted, else as-is.
+async function openOutput(media, remuxResult, baseName, audio, useDisk) {
+  const native = guessExt(media);
+  const remux = native === 'ts' && remuxResult?.ok && $('#toMp4').checked;
+  let ext = remux ? 'mp4' : native;
+  if (audio && ext === 'mp4') ext = 'm4a';
+  const filename = `${baseName}.${ext}`;
+  const sink = useDisk ? await diskSink(filename, ext) : memorySink(filename);
+  return { writer: remux ? createMp4Writer(sink) : sink, filename: sink.label, remux };
+}
+
+// While downloading: lock the settings, show progress and the Cancel button.
+function setBusy(busy) {
+  for (const id of ['variant', 'audio', 'name', 'toMp4', 'conc', 'toDisk', 'start']) {
+    const el = $('#' + id);
+    if (busy) {
+      el.dataset.wasDisabled = el.disabled;
+      el.disabled = true;
+    } else {
+      el.disabled = el.dataset.wasDisabled === 'true';
+    }
+  }
+  if (!busy) $('#start').disabled = false;
+  $('#cancel').hidden = !busy;
+  $('#cancel').disabled = false;
+  if (busy) {
+    $('#progressBox').classList.remove('idle');
+    $('#progress').value = 0;
+    $('#stats').textContent = 'Starting…';
+  }
+}
+
+async function start() {
+  const name = safeName($('#name').value);
+  controller = new AbortController();
+  const { signal } = controller;
+  setBusy(true);
+  let out;
+  try {
+    const { media, remux } = current;
+    const remuxResult = await remux;
+    const first = current.first; // read after the check finished, before anything can change it
+    const useDisk = $('#toDisk').checked && 'showSaveFilePicker' in window;
+    out = await openOutput(media, remuxResult, name, false, useDisk);
+    log(`Downloading video → ${out.filename}${out.remux ? ' (converting to MP4)' : ''}`);
+    await downloadMedia(media, out.writer, 'Video', signal, first);
+    log('Video done.', 'ok');
+
+    const sel = $('#audio');
+    if (!$('#audioRow').hidden && sel.value !== '') {
+      const track = sel._tracks[Number(sel.value)];
+      const audio = await loadPlaylist(track.url);
+      const { first, result } = await remuxCheck(audio);
+      out = await openOutput(audio, result, `${name}-audio`, true, false);
+      log(`Downloading audio (${track.name}) → ${out.filename}`);
+      await downloadMedia(audio, out.writer, 'Audio', signal, first);
+      log(`Audio done. Merge with: ffmpeg -i "<video file>" -i "${out.filename}" -c copy "${name}-merged.mp4"`, 'ok');
+    }
+    $('#stats').textContent += ' — complete';
+  } catch (e) {
+    out?.writer.abort();
+    if (e.name === 'AbortError') {
+      log(out ? 'Download cancelled; the partial file was discarded.' : 'Cancelled.', 'warn');
+      $('#stats').textContent = 'Cancelled';
+    } else {
+      log('Failed: ' + shortError(e), 'err');
+      $('#stats').textContent = 'Failed';
+    }
+  } finally {
+    controller = null;
+    setBusy(false);
+  }
+}
+
+(async () => {
+  if (!sourceUrl) {
+    $('#info').textContent = 'No playlist URL given.';
+    return;
+  }
+  $('#src').textContent = sourceUrl;
+  $('#name').value = safeName(pageTitle || 'video');
+  $('#name').addEventListener('input', () => (nameTouched = true));
+  if (!('showSaveFilePicker' in window)) {
+    $('#toDisk').checked = false;
+    $('#toDisk').disabled = true;
+  }
+  $('#start').onclick = start;
+  $('#cancel').onclick = () => {
+    $('#cancel').disabled = true;
+    $('#stats').textContent = 'Cancelling…';
+    controller?.abort();
+  };
+  // Closing the tab mid-download loses the file, so ask first.
+  addEventListener('beforeunload', (e) => {
+    if (controller) e.preventDefault();
+  });
+
+  await installHeaderRule();
+  try {
+    const root = await loadPlaylist(sourceUrl);
+    if (root.type === 'master') {
+      master = root;
+      const sel = $('#variant');
+      root.variants.forEach((v, i) => sel.append(new Option(variantLabel(v) || `Variant ${i + 1}`, String(i))));
+      sel.onchange = prepareSelected;
+      $('#variant').hidden = false;
+      $('#variantLabel').textContent = 'Quality';
+      log(`Master playlist with ${root.variants.length} qualities.`);
+    } else {
+      rootMedia = root;
+    }
+    prepareSelected();
+  } catch (e) {
+    showLoadError(e);
+  }
+})();
