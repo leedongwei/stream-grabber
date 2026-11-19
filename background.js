@@ -1,11 +1,13 @@
 // Stream Grabber — service worker.
-// Watches network traffic for HLS playlists, then reads each one in the
-// background to work out duration, quality, size and a title. State is kept
-// per tab and mirrored into chrome.storage.session so it survives
-// service-worker restarts.
+// Watches network traffic for HLS playlists and MP4 files played by the page.
+// Playlists are read in the background to work out duration, quality, size and
+// a title; MP4 files are downloaded directly with chrome.downloads, falling
+// back to the download page when the server refuses that. State is kept per
+// tab and mirrored into chrome.storage.session so it survives service-worker
+// restarts.
 
 importScripts('util.js', 'hls.js');
-/* global parseM3U8, summarize, measureSize, stripQuery, shortError, setRefererRule, removeRule */
+/* global parseM3U8, summarize, measureSize, stripQuery, shortError, safeName, setRefererRule, removeRule, downloadPageUrl */
 
 const tabs = new Map(); // tabId -> Map(key -> item)
 const referers = new Map(); // requestId -> Referer header value
@@ -16,6 +18,7 @@ let focusTabId = null; // tab the popup is showing; its items are probed first
 let loaded = null;
 
 const PROBE_RULE_ID = 1; // see setRefererRule in util.js for the id ranges
+const directDownloads = new Map(); // chrome.downloads id -> { item, name }, until it finishes
 const PROBE_TIMEOUT_MS = 5000; // whole probe, all requests included
 
 function load() {
@@ -45,11 +48,19 @@ async function addItem(tabId, item) {
   await load();
   let m = tabs.get(tabId);
   if (!m) tabs.set(tabId, (m = new Map()));
-  if (m.has(item.key)) return;
+  const prev = m.get(item.key);
+  if (prev) {
+    // A later range request of the same file may be the first to reveal its size.
+    if (item.info?.size && !prev.info?.size) {
+      prev.info = item.info;
+      persist(tabId);
+    }
+    return;
+  }
   m.set(item.key, { time: Date.now(), ...item });
   persist(tabId);
   updateBadge(tabId);
-  enqueueProbe(tabId, item.key);
+  if (item.kind === 'hls') enqueueProbe(tabId, item.key);
 }
 
 async function clearTab(tabId) {
@@ -175,7 +186,35 @@ function canonicalUrl(url) {
 }
 
 // ---------------------------------------------------------------------------
-// HLS detection via webRequest
+// Direct file downloads (MP4)
+// ---------------------------------------------------------------------------
+
+// Download a detected file with Chrome's downloader (fast, native, sends the
+// cookies). Chrome won't add a Referer to these requests (header rules don't
+// apply to them and the API refuses the header), so if the server refuses the
+// download, e.g. hotlink protection, the download page fetches it instead.
+async function downloadFile(tabId, key, name) {
+  const item = tabs.get(tabId)?.get(key);
+  if (!item) throw new Error('Stream no longer available');
+  const id = await chrome.downloads.download({ url: item.url, filename: safeName(name) + '.mp4', conflictAction: 'uniquify' });
+  directDownloads.set(id, { item, name });
+}
+
+chrome.downloads.onChanged.addListener(async (delta) => {
+  const state = delta.state?.current;
+  const pending = directDownloads.get(delta.id);
+  if (!pending || (state !== 'complete' && state !== 'interrupted')) return;
+  directDownloads.delete(delta.id);
+  const [d] = await chrome.downloads.search({ id: delta.id });
+  if (state === 'interrupted' && d?.error?.startsWith('SERVER_')) {
+    chrome.downloads.erase({ id: delta.id }); // drop the failed entry from Chrome's list
+    const { item, name } = pending;
+    chrome.tabs.create({ url: downloadPageUrl({ kind: 'file', url: item.url, referer: item.referer, title: name, size: item.info?.size?.bytes || '', reason: d.error }) });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Detection via webRequest
 // ---------------------------------------------------------------------------
 
 const FILTER = { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] };
@@ -206,20 +245,31 @@ chrome.webRequest.onHeadersReceived.addListener(
     } catch {
       return;
     }
-    const ct = d.responseHeaders?.find((x) => x.name.toLowerCase() === 'content-type')?.value || '';
-    if (!/\.m3u8$/i.test(path) && !/mpegurl/i.test(ct)) return;
+    const header = (name) => d.responseHeaders?.find((x) => x.name.toLowerCase() === name)?.value || '';
+    const ct = header('content-type');
+    const ref = referer || (d.initiator ? d.initiator + '/' : '');
 
-    const url = canonicalUrl(d.url);
-    addItem(d.tabId, {
-      key: 'hls:' + url,
-      kind: 'hls',
-      url,
-      referer: referer || (d.initiator ? d.initiator + '/' : ''),
-    });
+    if (/\.m3u8$/i.test(path) || /mpegurl/i.test(ct)) {
+      const url = canonicalUrl(d.url);
+      addItem(d.tabId, { key: 'hls:' + url, kind: 'hls', url, referer: ref });
+    } else if (d.type === 'media' && (/\.(mp4|m4v)$/i.test(path) || /^video\/mp4/i.test(ct))) {
+      // Only files a <video>/<audio> element plays: players that stream through
+      // JavaScript (HLS/DASH) fetch their .mp4 segments as XHR, so those are skipped.
+      const size = fileSize(d.statusCode, header('content-range'), header('content-length'));
+      addItem(d.tabId, { key: 'file:' + d.url, kind: 'file', url: d.url, referer: ref, info: { size } });
+    }
   },
   FILTER,
   ['responseHeaders']
 );
+
+// Total file size from a 206 "bytes 0-1023/52428800" or a full 200 response.
+function fileSize(status, contentRange, contentLength) {
+  const total = Number(contentRange.match(/\/(\d+)\s*$/)?.[1]);
+  if (total) return { bytes: total, exact: true };
+  if (status === 200 && Number(contentLength)) return { bytes: Number(contentLength), exact: true };
+  return null;
+}
 
 chrome.webRequest.onErrorOccurred.addListener((d) => referers.delete(d.requestId), FILTER);
 
@@ -243,9 +293,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     load().then(() => {
       const items = [...(tabs.get(msg.tabId)?.values() || [])];
       // Items restored after a service-worker restart may never have been probed.
-      for (const it of items) if (!it.info && !isChild(msg.tabId, it.url)) enqueueProbe(msg.tabId, it.key);
+      for (const it of items) if (it.kind === 'hls' && !it.info && !isChild(msg.tabId, it.url)) enqueueProbe(msg.tabId, it.key);
       sendResponse(items);
     });
+    return true;
+  }
+  if (msg?.cmd === 'downloadFile') {
+    load()
+      .then(() => downloadFile(msg.tabId, msg.key, msg.name))
+      .then(() => sendResponse({ ok: true }), (e) => sendResponse({ ok: false, error: shortError(e) }));
     return true;
   }
   if (msg?.cmd === 'clearTab') {

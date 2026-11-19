@@ -1,6 +1,9 @@
 /* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, measureSize, summarize, nameFromUrl, safeName,
    fmtBytes, fmtDur, fmtSize, shortError, setRefererRule, removeRule, checkRemuxable, createMp4Writer */
+// Two modes: an HLS stream (kind=hls, default) or a single MP4 file (kind=file,
+// used when the server refused Chrome's direct download, e.g. hotlink protection).
 const params = new URLSearchParams(location.search);
+const kind = params.get('kind') === 'file' ? 'file' : 'hls';
 const sourceUrl = params.get('url');
 const referer = params.get('referer') || '';
 const pageTitle = params.get('title') || '';
@@ -136,7 +139,7 @@ function memorySink(filename) {
 async function downloadMedia(media, writer, label, signal, first) {
   const segs = media.segments;
   const total = segs.length;
-  const conc = Math.max(1, Math.min(16, Number($('#conc').value) || 6));
+  const conc = Math.max(1, Math.min(16, Number($('#conc').value) || 3));
   const getKey = keyLoader(signal);
   const maps = new Map();
   const results = new Array(total);
@@ -149,11 +152,7 @@ async function downloadMedia(media, writer, label, signal, first) {
   let writeError = null;
   const t0 = performance.now();
 
-  function progress() {
-    const secs = (performance.now() - t0) / 1000;
-    $('#progress').value = done / total;
-    $('#stats').textContent = `${label}: ${done}/${total} segments · ${fmtBytes(bytes)} · ${fmtBytes(bytes / Math.max(secs, 0.001))}/s`;
-  }
+  const progress = () => showProgress(done / total, `${label}: ${done}/${total} segments`, bytes, t0);
 
   async function flush() {
     while (written < total && results[written]) {
@@ -211,6 +210,30 @@ async function downloadMedia(media, writer, label, signal, first) {
   await writer.close();
 }
 
+// A single file, streamed straight into the sink.
+async function downloadFile(url, writer, signal) {
+  const res = await fetch(url, { credentials: 'include', signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const total = Number(res.headers.get('content-length')) || Number(params.get('size')) || 0;
+  const reader = res.body.getReader();
+  const t0 = performance.now();
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await writer.write(value);
+    bytes += value.length;
+    showProgress(total ? bytes / total : 0, total ? `File: ${Math.floor((bytes / total) * 100)}%` : 'File', bytes, t0);
+  }
+  await writer.close();
+}
+
+function showProgress(fraction, label, bytes, t0) {
+  const secs = (performance.now() - t0) / 1000;
+  $('#progress').value = fraction;
+  $('#stats').textContent = `${label} · ${fmtBytes(bytes)} · ${fmtBytes(bytes / Math.max(secs, 0.001))}/s`;
+}
+
 // ---------------------------------------------------------------------------
 // UI
 // ---------------------------------------------------------------------------
@@ -261,7 +284,7 @@ function setFormat(state) {
     note.textContent = '';
   } else if (state.kind === 'no') {
     box.checked = false;
-    note.textContent = `Can't convert this stream (${state.reason}); it will be saved as .ts. Convert afterwards with: ffmpeg -i file.ts -c copy file.mp4`;
+    note.textContent = `Can't convert to MP4 (${state.reason}). Saving as .ts.`;
   }
 }
 
@@ -374,37 +397,19 @@ function setBusy(busy) {
   }
 }
 
-async function start() {
-  const name = safeName($('#name').value);
+// Runs one download with the shared busy state, Cancel button and error reporting.
+// The task sets ctx.out once it has opened an output, so a failure can discard it.
+async function runDownload(task) {
   controller = new AbortController();
-  const { signal } = controller;
+  const ctx = { signal: controller.signal, name: safeName($('#name').value), useDisk: $('#toDisk').checked && 'showSaveFilePicker' in window, out: null };
   setBusy(true);
-  let out;
   try {
-    const { media, remux } = current;
-    const remuxResult = await remux;
-    const first = current.first; // read after the check finished, before anything can change it
-    const useDisk = $('#toDisk').checked && 'showSaveFilePicker' in window;
-    out = await openOutput(media, remuxResult, name, false, useDisk);
-    log(`Downloading video → ${out.filename}${out.remux ? ' (converting to MP4)' : ''}`);
-    await downloadMedia(media, out.writer, 'Video', signal, first);
-    log('Video done.', 'ok');
-
-    const sel = $('#audio');
-    if (!$('#audioRow').hidden && sel.value !== '') {
-      const track = sel._tracks[Number(sel.value)];
-      const audio = await loadPlaylist(track.url);
-      const { first, result } = await remuxCheck(audio);
-      out = await openOutput(audio, result, `${name}-audio`, true, false);
-      log(`Downloading audio (${track.name}) → ${out.filename}`);
-      await downloadMedia(audio, out.writer, 'Audio', signal, first);
-      log(`Audio done. Merge with: ffmpeg -i "<video file>" -i "${out.filename}" -c copy "${name}-merged.mp4"`, 'ok');
-    }
+    await task(ctx);
     $('#stats').textContent += ' — complete';
   } catch (e) {
-    out?.writer.abort();
+    ctx.out?.writer.abort();
     if (e.name === 'AbortError') {
-      log(out ? 'Download cancelled; the partial file was discarded.' : 'Cancelled.', 'warn');
+      log(ctx.out ? 'Download cancelled; the partial file was discarded.' : 'Cancelled.', 'warn');
       $('#stats').textContent = 'Cancelled';
     } else {
       log('Failed: ' + shortError(e), 'err');
@@ -416,30 +421,37 @@ async function start() {
   }
 }
 
-(async () => {
-  if (!sourceUrl) {
-    $('#info').textContent = 'No playlist URL given.';
-    return;
-  }
-  $('#src').textContent = sourceUrl;
-  $('#name').value = safeName(pageTitle || 'video');
-  $('#name').addEventListener('input', () => (nameTouched = true));
-  if (!('showSaveFilePicker' in window)) {
-    $('#toDisk').checked = false;
-    $('#toDisk').disabled = true;
-  }
-  $('#start').onclick = start;
-  $('#cancel').onclick = () => {
-    $('#cancel').disabled = true;
-    $('#stats').textContent = 'Cancelling…';
-    controller?.abort();
-  };
-  // Closing the tab mid-download loses the file, so ask first.
-  addEventListener('beforeunload', (e) => {
-    if (controller) e.preventDefault();
-  });
+async function downloadHls(ctx) {
+  const { media, remux } = current;
+  const remuxResult = await remux;
+  const first = current.first; // read after the check finished, before anything can change it
+  ctx.out = await openOutput(media, remuxResult, ctx.name, false, ctx.useDisk);
+  log(`Downloading video → ${ctx.out.filename}${ctx.out.remux ? ' (converting to MP4)' : ''}`);
+  await downloadMedia(media, ctx.out.writer, 'Video', ctx.signal, first);
+  log('Video done.', 'ok');
 
-  await installHeaderRule();
+  const sel = $('#audio');
+  if (!$('#audioRow').hidden && sel.value !== '') {
+    const track = sel._tracks[Number(sel.value)];
+    const audio = await loadPlaylist(track.url);
+    const { first: audioFirst, result } = await remuxCheck(audio);
+    ctx.out = await openOutput(audio, result, `${ctx.name}-audio`, true, false);
+    log(`Downloading audio (${track.name}) → ${ctx.out.filename}`);
+    await downloadMedia(audio, ctx.out.writer, 'Audio', ctx.signal, audioFirst);
+    log(`Audio done. Merge with: ffmpeg -i "<video file>" -i "${ctx.out.filename}" -c copy "${ctx.name}-merged.mp4"`, 'ok');
+  }
+}
+
+async function downloadMp4File(ctx) {
+  const filename = `${ctx.name}.mp4`;
+  const sink = ctx.useDisk ? await diskSink(filename, 'mp4') : memorySink(filename);
+  ctx.out = { writer: sink, filename: sink.label };
+  log(`Downloading → ${sink.label}`);
+  await downloadFile(sourceUrl, sink, ctx.signal);
+  log('Done.', 'ok');
+}
+
+async function initHls() {
   try {
     const root = await loadPlaylist(sourceUrl);
     if (root.type === 'master') {
@@ -457,4 +469,44 @@ async function start() {
   } catch (e) {
     showLoadError(e);
   }
+}
+
+function initFile() {
+  for (const row of document.querySelectorAll('.hls-only')) row.hidden = true;
+  $('#variantLabel').textContent = 'File';
+  const size = Number(params.get('size'));
+  $('#info').replaceChildren(el('div', { className: 'facts' }, span('MP4'), span(size ? fmtBytes(size) : 'size unknown')));
+  $('#name').value = safeName(pageTitle || nameFromUrl(sourceUrl) || 'video');
+  $('#heading').textContent = $('#heading').title = $('#name').value;
+  const reason = params.get('reason');
+  if (reason) log(`The server refused Chrome's direct download (${reason}), so it's downloaded here with the page's Referer.`, 'warn');
+  $('#start').disabled = false;
+}
+
+(async () => {
+  if (!sourceUrl) {
+    $('#info').textContent = 'No URL given.';
+    return;
+  }
+  $('#src').textContent = sourceUrl;
+  $('#name').value = safeName(pageTitle || 'video');
+  $('#name').addEventListener('input', () => (nameTouched = true));
+  if (!('showSaveFilePicker' in window)) {
+    $('#toDisk').checked = false;
+    $('#toDisk').disabled = true;
+  }
+  $('#start').onclick = () => runDownload(kind === 'file' ? downloadMp4File : downloadHls);
+  $('#cancel').onclick = () => {
+    $('#cancel').disabled = true;
+    $('#stats').textContent = 'Cancelling…';
+    controller?.abort();
+  };
+  // Closing the tab mid-download loses the file, so ask first.
+  addEventListener('beforeunload', (e) => {
+    if (controller) e.preventDefault();
+  });
+
+  await installHeaderRule();
+  if (kind === 'file') initFile();
+  else await initHls();
 })();

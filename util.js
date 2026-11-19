@@ -96,7 +96,7 @@ function shortError(e) {
 
 // Many CDNs reject requests without the page's Referer/Origin. Our own fetches
 // (and downloads) get them back through a declarativeNetRequest session rule.
-// Rule ids: 1 = background probes, 2–99999 = direct downloads, 100000+ = download pages.
+// Rule ids: 1 = background probes, 100000 + tab id = download pages.
 async function setRefererRule(id, referer, condition) {
   await chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [id],
@@ -116,6 +116,9 @@ async function setRefererRule(id, referer, condition) {
     ],
   });
 }
+
+// The download page for an HLS stream (kind 'hls') or a single file (kind 'file').
+const downloadPageUrl = (params) => chrome.runtime.getURL('download.html') + '?' + new URLSearchParams(params);
 
 const removeRule = (id) => chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }).catch(() => {});
 

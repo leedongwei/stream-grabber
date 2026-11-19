@@ -2,9 +2,10 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Stream Grabber — HLS download</title>
+    <title>Stream Grabber — download</title>
     <link rel="stylesheet" href="popup.css" />
     <style>
+      [hidden] { display: none !important; } /* .row sets display: grid, which would override it */
       body { width: auto; max-height: none; max-width: 760px; margin: 0 auto; padding: 24px 16px; }
       h1 { font-size: 18px; margin: 0 0 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .src { color: var(--muted); word-break: break-all; font-size: 12px; margin-bottom: 16px; }
@@ -38,7 +39,7 @@
     </style>
   </head>
   <body>
-    <h1 id="heading">HLS download</h1>
+    <h1 id="heading">Download</h1>
     <div class="src" id="src"></div>
 
     <div class="row" id="variantRow">
@@ -48,7 +49,7 @@
         <div class="info" id="info">Loading playlist…</div>
       </div>
     </div>
-    <div class="row" id="audioRow" hidden>
+    <div class="row hls-only" id="audioRow" hidden>
       <label for="audio">Separate audio</label>
       <select id="audio"></select>
     </div>
@@ -56,16 +57,16 @@
       <label for="name">File name</label>
       <input type="text" id="name" spellcheck="false" />
     </div>
-    <div class="row">
+    <div class="row hls-only">
       <label>Format</label>
       <div>
         <label id="mp4Label"><input type="checkbox" id="toMp4" checked /> Convert to MP4</label>
         <div class="note" id="fmtNote">Checking stream…</div>
       </div>
     </div>
-    <div class="row">
+    <div class="row hls-only">
       <label for="conc">Parallel requests</label>
-      <input type="number" id="conc" min="1" max="16" value="6" />
+      <input type="number" id="conc" min="1" max="16" value="3" />
     </div>
     <div class="row">
       <span></span>

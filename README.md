@@ -1,6 +1,9 @@
 # Stream Grabber (Chrome extension)
 
-Finds HLS (`.m3u8`) video streams on the current page and downloads them as a single file, by default an `.mp4`.
+Finds video on the current page and downloads it:
+
+- **HLS streams** (`.m3u8`) are downloaded segment by segment and saved as one file, by default an `.mp4`.
+- **MP4 files** played by the page's `<video>` element are downloaded directly.
 
 ## Install
 
@@ -11,26 +14,38 @@ Finds HLS (`.m3u8`) video streams on the current page and downloads them as a si
 
 ## Usage
 
-Play the video, then open the popup. Each stream appears with its title, best resolution, length, estimated size and number of qualities. The quality and audio-track playlists that the player loads behind the scenes are hidden, so each video shows up once.
+Play the video, then open the popup.
+
+### HLS streams
+
+Each stream appears with its title, best resolution, length, estimated size and number of qualities. The quality and audio-track playlists that the player loads behind the scenes are hidden, so each video shows up once.
 
 - **Download** opens the download page:
-  - **Quality**: every option shows resolution, bitrate and an estimated size. The estimates are corrected using the measured size of the selected quality.
+  - **Quality**: every option shows what the playlist states (resolution, frame rate, bitrate). The line underneath shows length, estimated size and segment count for the selected quality.
   - **File name**: filled in automatically. It uses the title in the manifest if there is one (`#EXT-X-SESSION-DATA` `com.apple.hls.title`, or `#EXTINF` titles), otherwise the page title, otherwise a readable part of the URL.
   - **Convert to MP4** (on by default): repackages the MPEG-TS segments into a standard MP4 as they download, with no re-encoding and no quality loss. It works for H.264 video with AAC audio, which covers almost all HLS. For other codecs (HEVC, AC-3, MP3…) it saves `.ts` and explains why.
   - **Stream straight to disk**: writes the file as it downloads instead of holding it in memory. Use it for long videos.
   - AES-128 encrypted streams are decrypted automatically.
 - **Copy ffmpeg** copies an `ffmpeg … -c copy out.mp4` command, if you'd rather use ffmpeg.
 
+### MP4 files
+
+Files the page plays in a `<video>` element appear with their exact size (from the response headers). **Download** saves them with Chrome's own downloader, named after the page title.
+
+Some servers refuse downloads that don't come from their own page (hotlink protection). Chrome won't add the page's Referer to its own downloads, so when the server refuses, the extension removes the failed entry and opens the download page instead. That page fetches the file with the page's Referer and saves it, with progress and Cancel.
+
+MP4 segments that players fetch with JavaScript (HLS/DASH through Media Source Extensions) are not listed: they're pieces of a stream, not files.
+
 ## How it works
 
 | File | Role |
 |---|---|
-| `background.js` | Service worker. Detects `.m3u8` traffic and remembers each request's Referer. It also reads each playlist once (5 s limit) to get length, size, quality and title. |
+| `background.js` | Service worker. Detects `.m3u8` and `<video>` MP4 traffic and remembers each request's Referer. Reads each playlist once (5 s limit) to get length, size, quality and title; downloads MP4 files with `chrome.downloads`. |
 | `hls.js` | M3U8 parsing, AES-128 IVs, size estimation |
 | `remux.js` | TS → MP4 converter with no dependencies: reads the TS packets, splits video into H.264 frames and audio into AAC frames, then writes a regular MP4 (`moov` at the end) |
 | `util.js` | Shared by every context: file-name guessing, URL helpers, formatting, short error messages, the Referer header rule |
 | `dom.js` | `$` and `el()` helpers for the popup and download page |
-| `download.*` | Download page: parallel segment fetching with retries and time limits, AES-128 decryption, writing to disk |
+| `download.*` | Download page. HLS: parallel segment fetching with retries and time limits, AES-128 decryption, MP4 conversion. File mode: streams one MP4 with the page's Referer. Both write to disk or memory. |
 | `popup.*` | List of detected streams |
 
 Requests go out with the page's original Referer/Origin (set with `declarativeNetRequest` session rules), since many CDNs require it.
@@ -45,7 +60,7 @@ Runs Node's built-in test runner (Node 20+, no dependencies, no network):
 
 - `tests/unit.test.mjs`: playlist parsing, size estimates, names, URL and error helpers
 - `tests/remux.test.mjs`: builds a synthetic MPEG-TS stream (including frames split across packets and B-frames with negative composition offsets) and checks the MP4 tables the converter writes
-- `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, the check queue, time limits and error messages
+- `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, the check queue, time limits, error messages, MP4 detection and the download fallback
 
 ## Limitations
 

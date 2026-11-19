@@ -1,6 +1,6 @@
 // Service-worker tests: background.js runs in a VM with stand-in Chrome APIs,
 // against a local HTTP server. Covers detection filters, the probe queue,
-// time limits and the short error messages the popup shows.
+// time limits, the short error messages the popup shows, and MP4 downloads.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -35,22 +35,29 @@ after(() => {
 
 // A fresh background.js instance with stubbed chrome.* APIs.
 function startBackground() {
-  const ctx = vm.createContext({ fetch, AbortSignal, URL, TextDecoder, setTimeout, console: { warn() {}, log() {} } });
+  const ctx = vm.createContext({ fetch, AbortSignal, URL, URLSearchParams, TextDecoder, setTimeout, console: { warn() {}, log() {} } });
   // The stubs are created inside the VM so their promises belong to the same realm as
   // background.js, as in Chrome (cross-realm awaits take extra microtask turns).
-  const listeners = vm.runInContext(
+  const { listeners, calls } = vm.runInContext(
     `const listeners = {};
      const store = {};
+     const calls = { downloads: [], rules: [], tabs: [], erased: [], downloadState: {} };
      const on = (name) => ({ addListener: (fn) => (listeners[name] = fn) });
      globalThis.chrome = {
-       runtime: { id: 'test-extension', onMessage: on('message') },
+       runtime: { id: 'test-extension', getURL: (p) => 'chrome-extension://test-extension/' + p, onMessage: on('message') },
        storage: { session: { get: async () => ({ ...store }), set: async (o) => void Object.assign(store, o), remove: async (k) => void delete store[k] } },
        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
        webRequest: { onSendHeaders: on('send'), onHeadersReceived: on('headers'), onErrorOccurred: on('error'), onBeforeRequest: on('before') },
-       tabs: { TAB_ID_NONE: -1, onRemoved: on('removed') },
-       declarativeNetRequest: { updateSessionRules: async () => {} },
+       tabs: { TAB_ID_NONE: -1, onRemoved: on('removed'), create: async (o) => void calls.tabs.push(o.url) },
+       declarativeNetRequest: { updateSessionRules: async (r) => void calls.rules.push(r) },
+       downloads: {
+         download: async (o) => (calls.downloads.push(o), 42),
+         search: async ({ id }) => [{ id, ...calls.downloadState }],
+         erase: async ({ id }) => void calls.erased.push(id),
+         onChanged: on('downloadChanged'),
+       },
      };
-     listeners;`,
+     ({ listeners, calls });`,
     ctx
   );
   const load = (f) => readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
@@ -60,9 +67,13 @@ function startBackground() {
   let n = 0;
   return {
     // Simulate the browser fetching a URL from a page in `tabId`.
-    request(tabId, url, { method = 'GET', status = 200, contentType = '' } = {}) {
-      listeners.headers({ tabId, requestId: String(++n), url, method, statusCode: status, initiator: 'https://site.example', responseHeaders: [{ name: 'Content-Type', value: contentType }] });
+    request(tabId, url, { method = 'GET', status = 200, contentType = '', type = 'xmlhttprequest', headers = {} } = {}) {
+      const responseHeaders = Object.entries({ 'Content-Type': contentType, ...headers }).map(([name, value]) => ({ name, value: String(value) }));
+      listeners.headers({ tabId, requestId: String(++n), url, method, type, statusCode: status, initiator: 'https://site.example', responseHeaders });
     },
+    calls,
+    send: (msg) => new Promise((r) => listeners.message(msg, {}, (res) => r(JSON.parse(JSON.stringify(res))))),
+    downloadChanged: (delta) => listeners.downloadChanged(delta),
     navigate: (tabId) => listeners.before({ tabId, type: 'main_frame' }),
     getItems: (tabId) => new Promise((r) => listeners.message({ cmd: 'getItems', tabId }, {}, (items) => r(JSON.parse(JSON.stringify(items))))),
     // Poll like the popup does until every non-hidden item has details.
@@ -132,4 +143,54 @@ test('LL-HLS reloads with _HLS_ parameters count as one stream; navigation clear
   bg.navigate(5);
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(await bg.getItems(5), []);
+});
+
+test('MP4 files played by a media element are detected with their size; XHR segments are not', async () => {
+  const bg = startBackground();
+  bg.request(6, 'https://cdn.example/clip.mp4?sig=1', { type: 'media', status: 206, headers: { 'Content-Range': 'bytes 0-1023/52428800' } });
+  bg.request(6, 'https://cdn.example/clip.mp4?sig=1', { type: 'media', status: 206, headers: { 'Content-Range': 'bytes 1024-2047/52428800' } });
+  bg.request(6, 'https://cdn.example/full', { type: 'media', contentType: 'video/mp4', headers: { 'Content-Length': 1000 } });
+  bg.request(6, 'https://cdn.example/seg-5.mp4', { type: 'xmlhttprequest', contentType: 'video/mp4' }); // an MSE player's segment
+  const items = await bg.getItems(6);
+  assert.deepEqual(
+    items.map((i) => [i.kind, i.url, i.info.size]),
+    [
+      ['file', 'https://cdn.example/clip.mp4?sig=1', { bytes: 52428800, exact: true }],
+      ['file', 'https://cdn.example/full', { bytes: 1000, exact: true }],
+    ]
+  );
+});
+
+test('MP4 download uses chrome.downloads; nothing else happens when it succeeds', async () => {
+  const bg = startBackground();
+  bg.request(7, 'https://cdn.example/clip.mp4', { type: 'media', status: 206, headers: { 'Content-Range': 'bytes 0-1/10' } });
+  const [item] = await bg.getItems(7);
+  assert.deepEqual(await bg.send({ cmd: 'downloadFile', tabId: 7, key: item.key, name: 'My: Video' }), { ok: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(bg.calls.downloads)), [{ url: 'https://cdn.example/clip.mp4', filename: 'My_ Video.mp4', conflictAction: 'uniquify' }]);
+
+  bg.calls.downloadState.error = undefined;
+  await bg.downloadChanged({ id: 42, state: { current: 'complete' } });
+  assert.deepEqual([bg.calls.tabs, bg.calls.erased].map((a) => a.length), [0, 0]);
+  assert.deepEqual(await bg.send({ cmd: 'downloadFile', tabId: 7, key: 'file:gone', name: 'x' }), { ok: false, error: 'Stream no longer available' });
+});
+
+test('when the server refuses the direct download, the download page takes over with the Referer', async () => {
+  const bg = startBackground();
+  bg.request(8, 'https://cdn.example/clip.mp4?sig=1', { type: 'media', status: 206, headers: { 'Content-Range': 'bytes 0-1/5000' } });
+  const [item] = await bg.getItems(8);
+  await bg.send({ cmd: 'downloadFile', tabId: 8, key: item.key, name: 'Clip' });
+
+  bg.calls.downloadState.error = 'SERVER_FORBIDDEN';
+  await bg.downloadChanged({ id: 42, state: { current: 'interrupted' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(bg.calls.erased)), [42], 'failed entry removed from Chrome\'s list');
+  const page = new URL(bg.calls.tabs[0]);
+  assert.equal(page.pathname, '/download.html');
+  assert.deepEqual(Object.fromEntries(page.searchParams), {
+    kind: 'file',
+    url: 'https://cdn.example/clip.mp4?sig=1',
+    referer: 'https://site.example/',
+    title: 'Clip',
+    size: '5000',
+    reason: 'SERVER_FORBIDDEN',
+  });
 });

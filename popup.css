@@ -7,6 +7,7 @@
   --accent: #2f6fed;
   --accent-fg: #ffffff;
   --hls: #2f6fed;
+  --file: #12a594;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -48,6 +49,7 @@ main { padding: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 
   border-radius: 4px;
 }
 .tag.hls { background: var(--hls); }
+.tag.file { background: var(--file); }
 .name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta { color: var(--muted); font-size: 12px; margin-top: 4px; word-break: break-all; }
 .facts { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; font-size: 12px; }
@@ -82,4 +84,5 @@ button.ghost { border-color: transparent; background: transparent; color: var(--
   font-size: 12px;
 }
 .actions.split { justify-content: space-between; }
+.actions.end { justify-content: flex-end; }
 .facts:empty { display: none; }
