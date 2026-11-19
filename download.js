@@ -15,6 +15,7 @@ let prepareToken = 0;
 let controller = null;
 let ruleId = null;
 let nameTouched = false;
+let finished = false; // a download completed; Download stays disabled from then on
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -294,8 +295,15 @@ function pickName(media) {
     .filter(Boolean)
     .map(safeName)
     .find((n) => n !== 'video');
-  if (!nameTouched) $('#name').value = name || 'video';
-  $('#heading').textContent = $('#heading').title = $('#name').value;
+  if (nameTouched) return; // keep the user's name, and leave heading and title alone
+  $('#name').value = name || 'video';
+  showName();
+}
+
+// The heading and the tab title both show the default file name. Typing changes
+// neither; runDownload puts an edited name in the tab title.
+function showName() {
+  $('#heading').textContent = $('#heading').title = document.title = $('#name').value;
 }
 
 // Only what the master playlist itself states about each quality.
@@ -377,17 +385,18 @@ async function openOutput(media, remuxResult, baseName, audio, useDisk) {
 }
 
 // While downloading: lock the settings, show progress and the Cancel button.
+// Once a download has finished, the settings and Download stay locked.
 function setBusy(busy) {
   for (const id of ['variant', 'audio', 'name', 'toMp4', 'conc', 'toDisk', 'start']) {
     const el = $('#' + id);
     if (busy) {
       el.dataset.wasDisabled = el.disabled;
       el.disabled = true;
-    } else {
+    } else if (!finished) {
       el.disabled = el.dataset.wasDisabled === 'true';
     }
   }
-  if (!busy) $('#start').disabled = false;
+  if (!busy && !finished) $('#start').disabled = false;
   $('#cancel').hidden = !busy;
   $('#cancel').disabled = false;
   if (busy) {
@@ -402,9 +411,11 @@ function setBusy(busy) {
 async function runDownload(task) {
   controller = new AbortController();
   const ctx = { signal: controller.signal, name: safeName($('#name').value), useDisk: $('#toDisk').checked && 'showSaveFilePicker' in window, out: null };
+  document.title = ctx.name;
   setBusy(true);
   try {
     await task(ctx);
+    finished = true;
     $('#stats').textContent += ' — complete';
   } catch (e) {
     ctx.out?.writer.abort();
@@ -477,7 +488,7 @@ function initFile() {
   const size = Number(params.get('size'));
   $('#info').replaceChildren(el('div', { className: 'facts' }, span('MP4'), span(size ? fmtBytes(size) : 'size unknown')));
   $('#name').value = safeName(pageTitle || nameFromUrl(sourceUrl) || 'video');
-  $('#heading').textContent = $('#heading').title = $('#name').value;
+  showName();
   const reason = params.get('reason');
   if (reason) log(`The server refused Chrome's direct download (${reason}), so it's downloaded here with the page's Referer.`, 'warn');
   $('#start').disabled = false;
@@ -490,6 +501,7 @@ function initFile() {
   }
   $('#src').textContent = sourceUrl;
   $('#name').value = safeName(pageTitle || 'video');
+  showName();
   $('#name').addEventListener('input', () => (nameTouched = true));
   if (!('showSaveFilePicker' in window)) {
     $('#toDisk').checked = false;

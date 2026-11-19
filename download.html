@@ -35,6 +35,10 @@
       .actions { justify-content: flex-end; }
       .actions button { font-size: 13px; padding: 6px 14px; }
       .note:empty { display: none; }
+      /* Disabled controls fade out. */
+      button:disabled, select:disabled, input[type='text']:disabled, input[type='number']:disabled, label:has(> input:disabled) { opacity: 0.45; cursor: default; }
+      button:disabled:hover { border-color: var(--line); }
+      button.primary:disabled:hover { border-color: var(--accent); }
       @media (max-width: 520px) { .row { grid-template-columns: 1fr; } }
     </style>
   </head>
