@@ -34,6 +34,10 @@ Files the page plays in a `<video>` element appear with their exact size (from t
 
 Some servers refuse downloads that don't come from their own page (hotlink protection). Chrome won't add the page's Referer to its own downloads, so when the server refuses, the extension removes the failed entry and opens the download page instead. That page fetches the file with the page's Referer and saves it, with progress and Cancel.
 
+### Incognito
+
+To use the extension in Incognito windows, turn on **Allow in Incognito** on its `chrome://extensions` details page. It runs in split mode: Incognito windows get their own copy of the extension, so streams are fetched with the Incognito session's cookies, the download page opens in an Incognito window, and downloads (direct MP4s and saved HLS files) belong to the Incognito session, so Chrome doesn't keep them in your regular download history.
+
 MP4 segments that players fetch with JavaScript (HLS/DASH through Media Source Extensions) are not listed: they're pieces of a stream, not files.
 
 ## How it works

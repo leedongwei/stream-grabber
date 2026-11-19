@@ -17,7 +17,9 @@ let pumping = false;
 let focusTabId = null; // tab the popup is showing; its items are probed first
 let loaded = null;
 
-const PROBE_RULE_ID = 1; // see setRefererRule in util.js for the id ranges
+// See setRefererRule in util.js for the id ranges. The incognito instance
+// (split mode) gets its own id so the two workers never replace each other's rule.
+const PROBE_RULE_ID = globalThis.chrome?.extension?.inIncognitoContext ? 2 : 1;
 const directDownloads = new Map(); // chrome.downloads id -> { item, name }, until it finishes
 const PROBE_TIMEOUT_MS = 5000; // whole probe, all requests included
 

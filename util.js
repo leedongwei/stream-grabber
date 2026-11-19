@@ -96,7 +96,7 @@ function shortError(e) {
 
 // Many CDNs reject requests without the page's Referer/Origin. Our own fetches
 // (and downloads) get them back through a declarativeNetRequest session rule.
-// Rule ids: 1 = background probes, 100000 + tab id = download pages.
+// Rule ids: 1 = background probes (2 in incognito), 100000 + tab id = download pages.
 async function setRefererRule(id, referer, condition) {
   await chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [id],

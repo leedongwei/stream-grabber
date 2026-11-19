@@ -10,6 +10,7 @@
     "scripting",
     "declarativeNetRequestWithHostAccess"
   ],
+  "incognito": "split",
   "host_permissions": [
     "<all_urls>"
   ],

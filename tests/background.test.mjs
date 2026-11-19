@@ -35,7 +35,7 @@ after(() => {
 });
 
 // A fresh background.js instance with stubbed chrome.* APIs.
-function startBackground() {
+function startBackground({ incognito = false } = {}) {
   const ctx = vm.createContext({ fetch, AbortSignal, URL, URLSearchParams, TextDecoder, setTimeout, console: { warn() {}, log() {} } });
   // The stubs are created inside the VM so their promises belong to the same realm as
   // background.js, as in Chrome (cross-realm awaits take extra microtask turns).
@@ -45,6 +45,7 @@ function startBackground() {
      const calls = { downloads: [], rules: [], tabs: [], erased: [], downloadState: {}, frames: [] };
      const on = (name) => ({ addListener: (fn) => (listeners[name] = fn) });
      globalThis.chrome = {
+       extension: { inIncognitoContext: ${incognito} },
        runtime: { id: 'test-extension', getURL: (p) => 'chrome-extension://test-extension/' + p, onMessage: on('message') },
        storage: { session: { get: async () => ({ ...store }), set: async (o) => void Object.assign(store, o), remove: async (k) => void delete store[k] } },
        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
@@ -216,4 +217,17 @@ test('opening the popup recovers streams the page loaded before the extension wa
   const info = byFile(await bg.settle(9));
   assert.deepEqual(info['movie.mp4'], { size: { bytes: 31337, exact: true } }, 'recovered file gets its size from a HEAD request');
   assert.equal(info['master.m3u8'].duration, 60, 'recovered playlist is read like a detected one');
+});
+
+test('incognito: split mode, and the incognito worker uses its own probe header rule', async () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.incognito, 'split'); // downloads and fetches stay in the incognito session
+  const ids = async (incognito) => {
+    const bg = startBackground({ incognito });
+    bg.request(7, `${base}/master.m3u8`);
+    await bg.settle(7);
+    return [...new Set(bg.calls.rules.flatMap((r) => [...(r.addRules || []).map((a) => a.id), ...(r.removeRuleIds || [])]))];
+  };
+  assert.deepEqual(await ids(false), [1]);
+  assert.deepEqual(await ids(true), [2]);
 });
