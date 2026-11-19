@@ -16,6 +16,7 @@ let controller = null;
 let ruleId = null;
 let nameTouched = false;
 let finished = false; // a download completed; Download stays disabled from then on
+let savedDownloadId = null; // chrome.downloads id of the saved file, when Chrome's downloader saved it
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -114,7 +115,7 @@ function memorySink(filename) {
   const parts = [];
   const starts = [];
   let size = 0;
-  return {
+  const sink = {
     label: filename,
     write: (u8) => {
       starts.push(size);
@@ -128,10 +129,12 @@ function memorySink(filename) {
     },
     close: async () => {
       const url = URL.createObjectURL(new Blob(parts));
-      await chrome.downloads.download({ url, filename, saveAs: false });
+      sink.downloadId = await chrome.downloads.download({ url, filename, saveAs: false });
+      savedDownloadId ??= sink.downloadId; // with separate audio, the video (first file) is the one to reveal
     },
     abort: () => (parts.length = 0),
   };
+  return sink;
 }
 
 // ---------------------------------------------------------------------------
@@ -397,8 +400,9 @@ function setBusy(busy) {
     }
   }
   if (!busy && !finished) $('#start').disabled = false;
-  $('#cancel').hidden = !busy;
+  $('#cancel').hidden = !busy || finished;
   $('#cancel').disabled = false;
+  $('#reveal').hidden = busy || !finished;
   if (busy) {
     $('#progressBox').classList.remove('idle');
     $('#progress').value = 0;
@@ -508,6 +512,14 @@ function initFile() {
     $('#toDisk').disabled = true;
   }
   $('#start').onclick = () => runDownload(kind === 'file' ? downloadMp4File : downloadHls);
+  if (!/Mac/.test(navigator.platform)) $('#reveal').textContent = 'Open folder';
+  // Chrome's downloader saved it: open its folder with the file selected. A file
+  // streamed to disk went where the user chose in the save dialog, which no
+  // extension API can open, so fall back to Chrome's default download folder.
+  $('#reveal').onclick = () => {
+    if (savedDownloadId != null) chrome.downloads.show(savedDownloadId);
+    else chrome.downloads.showDefaultFolder();
+  };
   $('#cancel').onclick = () => {
     $('#cancel').disabled = true;
     $('#stats').textContent = 'Cancelling…';
