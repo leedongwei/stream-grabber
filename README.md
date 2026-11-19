@@ -14,7 +14,7 @@ Finds video on the current page and downloads it:
 
 ## Usage
 
-Play the video, then open the popup.
+Play the video, then open the popup. Streams the page loaded before the extension was running (for example, a tab left open while the extension was reloaded) are recovered from the page's own list of loaded files when the popup opens.
 
 ### HLS streams
 

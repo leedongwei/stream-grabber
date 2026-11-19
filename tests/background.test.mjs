@@ -23,6 +23,7 @@ before(async () => {
     if (path === '/forbidden.m3u8') return res.writeHead(403).end();
     if (path === '/page.m3u8') return res.end('<html>not a playlist</html>');
     if (/^\/seg\d\.ts$/.test(path) && req.method === 'HEAD') return res.writeHead(200, { 'Content-Length': 1250000 }).end();
+    if (path === '/movie.mp4' && req.method === 'HEAD') return res.writeHead(200, { 'Content-Length': 31337 }).end();
     // /hang.m3u8 and anything else: never answer
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -41,7 +42,7 @@ function startBackground() {
   const { listeners, calls } = vm.runInContext(
     `const listeners = {};
      const store = {};
-     const calls = { downloads: [], rules: [], tabs: [], erased: [], downloadState: {} };
+     const calls = { downloads: [], rules: [], tabs: [], erased: [], downloadState: {}, frames: [] };
      const on = (name) => ({ addListener: (fn) => (listeners[name] = fn) });
      globalThis.chrome = {
        runtime: { id: 'test-extension', getURL: (p) => 'chrome-extension://test-extension/' + p, onMessage: on('message') },
@@ -50,6 +51,7 @@ function startBackground() {
        webRequest: { onSendHeaders: on('send'), onHeadersReceived: on('headers'), onErrorOccurred: on('error'), onBeforeRequest: on('before') },
        tabs: { TAB_ID_NONE: -1, onRemoved: on('removed'), create: async (o) => void calls.tabs.push(o.url) },
        declarativeNetRequest: { updateSessionRules: async (r) => void calls.rules.push(r) },
+       scripting: { executeScript: async () => calls.frames.map((result) => ({ result })) },
        downloads: {
          download: async (o) => (calls.downloads.push(o), 42),
          search: async ({ id }) => [{ id, ...calls.downloadState }],
@@ -193,4 +195,25 @@ test('when the server refuses the direct download, the download page takes over 
     size: '5000',
     reason: 'SERVER_FORBIDDEN',
   });
+});
+
+test('opening the popup recovers streams the page loaded before the extension was watching', async () => {
+  const bg = startBackground();
+  bg.calls.frames.push(
+    { page: 'https://site.example/watch', entries: [[`${base}/master.m3u8`, 'fetch'], [`${base}/movie.mp4`, 'video'], ['https://cdn.example/seg-1.mp4', 'xmlhttprequest'], ['https://site.example/app.js', 'script']] },
+    { page: 'https://player.example/embed', entries: [['https://player.example/live.m3u8?_HLS_msn=4', 'xmlhttprequest']] }
+  );
+  assert.deepEqual(await bg.getItems(9), [], 'nothing until the popup asks for a scan');
+  const scanned = await bg.send({ cmd: 'getItems', tabId: 9, scan: true });
+  assert.deepEqual(
+    scanned.map((i) => [i.kind, i.url, i.referer]),
+    [
+      ['hls', `${base}/master.m3u8`, 'https://site.example/watch'],
+      ['file', `${base}/movie.mp4`, 'https://site.example/watch'],
+      ['hls', 'https://player.example/live.m3u8', 'https://player.example/embed'],
+    ]
+  );
+  const info = byFile(await bg.settle(9));
+  assert.deepEqual(info['movie.mp4'], { size: { bytes: 31337, exact: true } }, 'recovered file gets its size from a HEAD request');
+  assert.equal(info['master.m3u8'].duration, 60, 'recovered playlist is read like a detected one');
 });

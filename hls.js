@@ -175,14 +175,15 @@ function bitrateTagSize(media) {
 
 const bandwidthSize = (media, bw) => (bw && media.duration ? { bytes: (bw * media.duration) / 8, exact: false } : null);
 
-async function segmentByteSize(seg, signal) {
+// Size of a remote file from a HEAD request, or a 1-byte range request's Content-Range. 0 if unknown.
+async function remoteByteSize(url, signal) {
   try {
-    const r = await fetch(seg.url, { method: 'HEAD', credentials: 'include', signal });
+    const r = await fetch(url, { method: 'HEAD', credentials: 'include', signal });
     const cl = Number(r.headers.get('content-length'));
     if (r.ok && cl) return cl;
   } catch {}
   try {
-    const r = await fetch(seg.url, { headers: { Range: 'bytes=0-0' }, credentials: 'include', signal });
+    const r = await fetch(url, { headers: { Range: 'bytes=0-0' }, credentials: 'include', signal });
     const m = (r.headers.get('content-range') || '').match(/\/(\d+)\s*$/);
     r.body?.cancel().catch(() => {});
     if (m) return Number(m[1]);
@@ -199,7 +200,7 @@ async function measureSize(media, bandwidth, signal) {
   const segs = media.segments;
   if (segs.length) {
     const seg = segs[Math.floor(segs.length / 2)];
-    const b = await segmentByteSize(seg, signal);
+    const b = await remoteByteSize(seg.url, signal);
     if (b) {
       const bytes = seg.duration && media.duration ? (b / seg.duration) * media.duration : b * segs.length;
       return { bytes, exact: false };

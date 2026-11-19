@@ -7,7 +7,7 @@
 // restarts.
 
 importScripts('util.js', 'hls.js');
-/* global parseM3U8, summarize, measureSize, stripQuery, shortError, safeName, setRefererRule, removeRule, downloadPageUrl */
+/* global parseM3U8, summarize, measureSize, remoteByteSize, stripQuery, shortError, safeName, setRefererRule, removeRule, downloadPageUrl */
 
 const tabs = new Map(); // tabId -> Map(key -> item)
 const referers = new Map(); // requestId -> Referer header value
@@ -60,7 +60,7 @@ async function addItem(tabId, item) {
   m.set(item.key, { time: Date.now(), ...item });
   persist(tabId);
   updateBadge(tabId);
-  if (item.kind === 'hls') enqueueProbe(tabId, item.key);
+  if (!item.info) enqueueProbe(tabId, item.key);
 }
 
 async function clearTab(tabId) {
@@ -93,6 +93,32 @@ async function withReferer(referer, fn) {
   }
 }
 
+// Playlists: length, size, qualities and title from the best quality.
+async function readPlaylist(item, signal) {
+  const root = parseM3U8(await getText(item.url, signal), item.url);
+  if (root.type !== 'master') return { master: false, title: root.title || null, ...summarize(root), size: await measureSize(root, 0, signal) };
+  const best = root.variants[0];
+  if (!best) throw new Error('Master playlist has no variants');
+  const media = parseM3U8(await getText(best.url, signal), best.url);
+  return {
+    master: true,
+    variants: root.variants.length,
+    resolution: best.resolution,
+    children: [...root.variants.map((v) => v.url), ...root.media.filter((m) => m.url).map((m) => m.url)],
+    title: root.title || media.title || null,
+    ...summarize(media),
+    size: await measureSize(media, best.avgBandwidth || best.bandwidth, signal),
+  };
+}
+
+// Files found without their response headers (see scanTab): just the size.
+async function readFile(item, signal) {
+  const bytes = await remoteByteSize(item.url, signal);
+  return { size: bytes ? { bytes, exact: true } : null };
+}
+
+const READERS = { hls: readPlaylist, file: readFile };
+
 async function probe(tabId, key) {
   const item = tabs.get(tabId)?.get(key);
   if (!item) return;
@@ -101,24 +127,7 @@ async function probe(tabId, key) {
   // so the probe always finishes (and cleans up its header rule) before the next starts.
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   try {
-    info = await withReferer(item.referer, async () => {
-      const root = parseM3U8(await getText(item.url, signal), item.url);
-      if (root.type === 'master') {
-        const best = root.variants[0];
-        if (!best) throw new Error('Master playlist has no variants');
-        const media = parseM3U8(await getText(best.url, signal), best.url);
-        return {
-          master: true,
-          variants: root.variants.length,
-          resolution: best.resolution,
-          children: [...root.variants.map((v) => v.url), ...root.media.filter((m) => m.url).map((m) => m.url)],
-          title: root.title || media.title || null,
-          ...summarize(media),
-          size: await measureSize(media, best.avgBandwidth || best.bandwidth, signal),
-        };
-      }
-      return { master: false, title: root.title || null, ...summarize(root), size: await measureSize(root, 0, signal) };
-    });
+    info = await withReferer(item.referer, () => READERS[item.kind](item, signal));
   } catch (e) {
     info = { error: signal.aborted ? 'Timed out' : shortError(e) };
     console.warn('[Stream Grabber] probe failed:', item.url, info.error, e);
@@ -239,29 +248,61 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (d.statusCode < 200 || d.statusCode >= 300) return;
     if (d.method && d.method !== 'GET') return; // e.g. a player's HEAD check: not a separate stream
 
-    let path;
-    try {
-      path = new URL(d.url).pathname;
-    } catch {
-      return;
-    }
     const header = (name) => d.responseHeaders?.find((x) => x.name.toLowerCase() === name)?.value || '';
-    const ct = header('content-type');
-    const ref = referer || (d.initiator ? d.initiator + '/' : '');
-
-    if (/\.m3u8$/i.test(path) || /mpegurl/i.test(ct)) {
-      const url = canonicalUrl(d.url);
-      addItem(d.tabId, { key: 'hls:' + url, kind: 'hls', url, referer: ref });
-    } else if (d.type === 'media' && (/\.(mp4|m4v)$/i.test(path) || /^video\/mp4/i.test(ct))) {
-      // Only files a <video>/<audio> element plays: players that stream through
-      // JavaScript (HLS/DASH) fetch their .mp4 segments as XHR, so those are skipped.
-      const size = fileSize(d.statusCode, header('content-range'), header('content-length'));
-      addItem(d.tabId, { key: 'file:' + d.url, kind: 'file', url: d.url, referer: ref, info: { size } });
-    }
+    const kind = classify(d.url, header('content-type'), d.type === 'media');
+    if (!kind) return;
+    const size = kind === 'file' ? fileSize(d.statusCode, header('content-range'), header('content-length')) : null;
+    addDetected(d.tabId, kind, d.url, referer || (d.initiator ? d.initiator + '/' : ''), size);
   },
   FILTER,
   ['responseHeaders']
 );
+
+// 'hls', 'file' or null. MP4 files only count when a <video>/<audio> element
+// plays them: players that stream through JavaScript (HLS/DASH via MSE) fetch
+// their .mp4 segments as XHR/fetch, and those aren't files.
+function classify(url, contentType, fromMediaElement) {
+  let path;
+  try {
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol)) return null;
+    path = u.pathname;
+  } catch {
+    return null;
+  }
+  if (/\.m3u8$/i.test(path) || /mpegurl/i.test(contentType)) return 'hls';
+  if (fromMediaElement && (/\.(mp4|m4v)$/i.test(path) || /^video\/mp4/i.test(contentType))) return 'file';
+  return null;
+}
+
+function addDetected(tabId, kind, rawUrl, referer, size) {
+  const url = kind === 'hls' ? canonicalUrl(rawUrl) : rawUrl;
+  // Files without a known size get no info yet, so a probe fills it in.
+  return addItem(tabId, { key: `${kind}:${url}`, kind, url, referer, info: size ? { size } : undefined });
+}
+
+// Streams the page loaded before the extension was watching (e.g. a page left
+// open while the extension was reloaded) never passed through webRequest.
+// Recover them from each frame's resource-timing list when the popup opens.
+async function scanTab(tabId) {
+  let frames;
+  try {
+    frames = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => ({ page: location.href, entries: performance.getEntriesByType('resource').map((e) => [e.name, e.initiatorType]) }),
+    });
+  } catch {
+    return; // e.g. chrome:// pages, the Web Store
+  }
+  const adds = [];
+  for (const { result } of frames) {
+    for (const [url, initiator] of result?.entries || []) {
+      const kind = classify(url, '', initiator === 'video' || initiator === 'audio');
+      if (kind) adds.push(addDetected(tabId, kind, url, result.page, null));
+    }
+  }
+  await Promise.all(adds);
+}
 
 // Total file size from a 206 "bytes 0-1023/52428800" or a full 200 response.
 function fileSize(status, contentRange, contentLength) {
@@ -290,10 +331,11 @@ chrome.tabs.onRemoved.addListener((tabId) => clearTab(tabId));
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.cmd === 'getItems') {
     focusTabId = msg.tabId;
-    load().then(() => {
+    load().then(async () => {
+      if (msg.scan) await scanTab(msg.tabId);
       const items = [...(tabs.get(msg.tabId)?.values() || [])];
       // Items restored after a service-worker restart may never have been probed.
-      for (const it of items) if (it.kind === 'hls' && !it.info && !isChild(msg.tabId, it.url)) enqueueProbe(msg.tabId, it.key);
+      for (const it of items) if (!it.info && !isChild(msg.tabId, it.url)) enqueueProbe(msg.tabId, it.key);
       sendResponse(items);
     });
     return true;

@@ -94,7 +94,9 @@ function render(items) {
 async function refresh() {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) return;
-  const items = await chrome.runtime.sendMessage({ cmd: 'getItems', tabId: tab.id });
+  // The first request also recovers streams the page loaded before the extension was watching.
+  const items = await chrome.runtime.sendMessage({ cmd: 'getItems', tabId: tab.id, scan: !refresh.scanned });
+  refresh.scanned = true;
   render(items || []);
 }
 
