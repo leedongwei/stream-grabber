@@ -208,8 +208,12 @@ async function downloadFile(tabId, key, name) {
   const item = tabs.get(tabId)?.get(key);
   if (!item) throw new Error('Stream no longer available');
   const id = await chrome.downloads.download({ url: item.url, filename: safeName(name) + '.mp4', conflictAction: 'uniquify' });
-  directDownloads.set(id, { item, name });
+  directDownloads.set(id, { item, name, tabId });
 }
+
+// The window a tab is in, so the download page opens next to it (an Incognito
+// window stays Incognito). Undefined if the tab has since closed.
+const windowOf = (tabId) => chrome.tabs.get(tabId).then((t) => t.windowId, () => undefined);
 
 chrome.downloads.onChanged.addListener(async (delta) => {
   const state = delta.state?.current;
@@ -219,8 +223,8 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   const [d] = await chrome.downloads.search({ id: delta.id });
   if (state === 'interrupted' && d?.error?.startsWith('SERVER_')) {
     chrome.downloads.erase({ id: delta.id }); // drop the failed entry from Chrome's list
-    const { item, name } = pending;
-    chrome.tabs.create({ url: downloadPageUrl({ kind: 'file', url: item.url, referer: item.referer, title: name, size: item.info?.size?.bytes || '', reason: d.error }) });
+    const { item, name, tabId } = pending;
+    chrome.tabs.create({ windowId: await windowOf(tabId), url: downloadPageUrl({ kind: 'file', url: item.url, referer: item.referer, title: name, size: item.info?.size?.bytes || '', reason: d.error }) });
   }
 });
 

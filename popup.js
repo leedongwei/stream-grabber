@@ -41,7 +41,7 @@ function card(it, { tag, facts, extra, buttons, split }) {
 }
 
 function hlsCard(it) {
-  const open = () => chrome.tabs.create({ url: downloadPageUrl({ kind: 'hls', url: it.url, referer: it.referer || '', title: tab?.title || '' }) });
+  const open = () => chrome.tabs.create({ windowId: tab?.windowId, url: downloadPageUrl({ kind: 'hls', url: it.url, referer: it.referer || '', title: tab?.title || '' }) });
   const ffmpeg = `ffmpeg ${it.referer ? `-referer "${it.referer}" ` : ''}-i "${it.url}" -c copy "${safeName(displayName(it))}.mp4"`;
   const copyFfmpeg = async () => {
     await navigator.clipboard.writeText(ffmpeg);

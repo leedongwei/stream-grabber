@@ -50,7 +50,7 @@ function startBackground({ incognito = false } = {}) {
        storage: { session: { get: async () => ({ ...store }), set: async (o) => void Object.assign(store, o), remove: async (k) => void delete store[k] } },
        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
        webRequest: { onSendHeaders: on('send'), onHeadersReceived: on('headers'), onErrorOccurred: on('error'), onBeforeRequest: on('before') },
-       tabs: { TAB_ID_NONE: -1, onRemoved: on('removed'), create: async (o) => void calls.tabs.push(o.url) },
+       tabs: { TAB_ID_NONE: -1, onRemoved: on('removed'), get: async (id) => ({ id, windowId: 900 + id }), create: async (o) => void calls.tabs.push(o) },
        declarativeNetRequest: { updateSessionRules: async (r) => void calls.rules.push(r) },
        scripting: { executeScript: async () => calls.frames.map((result) => ({ result })) },
        downloads: {
@@ -186,7 +186,8 @@ test('when the server refuses the direct download, the download page takes over 
   bg.calls.downloadState.error = 'SERVER_FORBIDDEN';
   await bg.downloadChanged({ id: 42, state: { current: 'interrupted' } });
   assert.deepEqual(JSON.parse(JSON.stringify(bg.calls.erased)), [42], 'failed entry removed from Chrome\'s list');
-  const page = new URL(bg.calls.tabs[0]);
+  assert.equal(bg.calls.tabs[0].windowId, 908, 'opens in the window of the tab the stream came from');
+  const page = new URL(bg.calls.tabs[0].url);
   assert.equal(page.pathname, '/download.html');
   assert.deepEqual(Object.fromEntries(page.searchParams), {
     kind: 'file',

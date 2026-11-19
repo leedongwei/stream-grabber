@@ -513,9 +513,12 @@ function initFile() {
     $('#stats').textContent = 'Cancelling…';
     controller?.abort();
   };
-  // Closing the tab mid-download loses the file, so ask first.
+  // Closing the tab mid-download loses the file, so ask first. Chrome shows its own
+  // "Leave site?" prompt; setting returnValue as well covers older code paths.
   addEventListener('beforeunload', (e) => {
-    if (controller) e.preventDefault();
+    if (!controller) return;
+    e.preventDefault();
+    e.returnValue = '';
   });
 
   await installHeaderRule();
