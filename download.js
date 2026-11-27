@@ -103,6 +103,9 @@ const MIME = { mp4: 'video/mp4', m4a: 'audio/mp4', ts: 'video/mp2t', aac: 'audio
 async function diskSink(filename, ext) {
   // Offering only this file type (no "All files") makes the dialog keep the extension.
   const handle = await showSaveFilePicker({
+    // Chrome reopens the dialog in the folder last used with this id. If that folder is gone
+    // (say, an unplugged external drive), it falls back to the default folder.
+    id: 'save',
     suggestedName: filename,
     excludeAcceptAllOption: true,
     types: [{ description: ext.toUpperCase() + ' file', accept: { [MIME[ext] || 'application/octet-stream']: ['.' + ext] } }],
