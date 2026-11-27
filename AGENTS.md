@@ -27,6 +27,21 @@ A Manifest V3 Chrome extension with **no build step and no dependencies**. Every
 5. Run `npm test`. It must pass and stay fast (about 2 s today).
 6. Commit straight to `main`; don't create feature branches. Commits use `type(scope): Sentence in the imperative`, for example `feat(download-page): …`, `fix(incognito): …`. Then add a one-line summary and a few `- ` bullets that say what changed, tests included.
 
+## Versioning
+
+The version lives only in `manifest.json` (`"version"`). `package.json` has none; don't add one. Follow semver, `MAJOR.MINOR.PATCH`:
+
+| Bump | When | Example |
+|---|---|---|
+| `PATCH` | Bug fixes and small changes users won't see as new (`fix(…)`, `perf(…)`) | `1.3.0` → `1.3.1` |
+| `MINOR` | New features or new visible behaviour that keep existing behaviour working (`feat(…)`) | `1.3.1` → `1.4.0`, resetting `PATCH` |
+| `MAJOR` | Changes that break what users rely on: a removed feature, a new permission Chrome will prompt for, a changed file name or format | `1.4.0` → `2.0.0`, resetting the rest |
+
+- Bump once per release, not once per commit. If several changes go out together, the largest one decides the bump.
+- Changes that don't ship to users (`docs(…)`, `test(…)`, `chore(…)`) don't bump the version.
+- Chrome only accepts one to four dot-separated integers, so don't use pre-release or build suffixes like `-beta.1` or `+abc`.
+- Put the bump in the commit with the change that triggers it, or in a separate `chore(release): Bump version to X.Y.Z` commit.
+
 ## Tests
 
 `npm test` runs `node --test tests/`, which picks up `tests/*.test.mjs`. Helpers live in `tests/fixtures/`, where the runner doesn't treat them as tests.
