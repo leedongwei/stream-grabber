@@ -429,6 +429,12 @@ function setBusy(busy) {
   }
 }
 
+// Replaces the tab's icon with an emoji, drawn as an SVG so it needs no image file.
+function setFavicon(emoji) {
+  const link = document.querySelector('link[rel="icon"]') || document.head.appendChild(Object.assign(document.createElement('link'), { rel: 'icon' }));
+  link.href = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">${emoji}</text></svg>`);
+}
+
 // Runs one download with the shared busy state, Cancel button and error reporting.
 // The task sets ctx.out once it has opened an output, so a failure can discard it.
 async function runDownload(task) {
@@ -440,6 +446,7 @@ async function runDownload(task) {
     await task(ctx);
     finished = true;
     $('#stats').textContent += ' — complete';
+    setFavicon('✅');
   } catch (e) {
     ctx.out?.writer.abort();
     if (e.name === 'AbortError') {
