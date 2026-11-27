@@ -16,6 +16,7 @@ const CHUNK = 4 * 1024 * 1024; // download.js splits files into parts of this si
 const MP4 = new Uint8Array(1000).fill(7);
 const BIG = new Uint8Array(randomBytes(3 * CHUNK + 123)); // 4 parts, the last one short
 const SEG = new Uint8Array(188 * 4).fill(0xff); // not real MPEG-TS, so it's saved as .ts without remuxing
+const SLOW = Array.from({ length: 24 }, (_, i) => new Uint8Array(188).fill(i)); // distinct bytes, to check the order
 
 // AES-128: two segments starting at media sequence 5, so the default IVs are 5 and 6.
 const KEY = new Uint8Array(randomBytes(16));
@@ -46,6 +47,8 @@ const mediaPlaylist = (segs, extra = '', end = '#EXT-X-ENDLIST\n') =>
 let server;
 let base;
 let requests = []; // { path, range, ifRange } of every request, in order
+let inFlight = 0; // /slow segment GETs not answered yet
+let peak = 0; // most /slow segment requests in flight at once, since the test last reset it
 const hits = new Map(); // path -> number of requests so far
 
 // Replies with a byte range of `data` if one was asked for, else all of it.
@@ -80,6 +83,15 @@ before(async () => {
     // HLS
     if (path === '/media.m3u8') return playlist(mediaPlaylist(['seg0.ts', 'seg1.ts']));
     if (/^\/seg\d\.ts$/.test(path)) return body(SEG);
+    // Segments that take a while, so a test can change the number of requests mid-download.
+    if (path === '/slow.m3u8') return playlist(mediaPlaylist(Array.from({ length: SLOW.length }, (_, i) => `slow${i}.ts`)));
+    if (path === '/slowinit.m3u8') return playlist(mediaPlaylist(Array.from({ length: SLOW.length }, (_, i) => `slow${i}.ts`), '#EXT-X-MAP:URI="slowinit.mp4"\n'));
+    if (path === '/slowinit.mp4') return setTimeout(() => body(INIT[0]), 100);
+    if (/^\/slow\d+\.ts$/.test(path)) {
+      const counted = req.method === 'GET'; // not the page's HEAD size check
+      if (counted) peak = Math.max(peak, ++inFlight);
+      return setTimeout(() => (counted && inFlight--, body(SLOW[Number(path.slice(5, -3))])), 40);
+    }
     if (path === '/aes.m3u8') return playlist(mediaPlaylist(['aes0.ts', 'aes1.ts'], '#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'));
     if (path === '/key.bin') return body(KEY);
     if (/^\/aes\d\.ts$/.test(path)) return body(CIPHER[Number(path[4])]);
@@ -137,7 +149,7 @@ async function openPage(query, { tabIndex = 4, move, picker, ready = true } = {}
   const listeners = {};
   // The form's defaults from download.html.
   const byId = new Map(
-    Object.entries({ toMp4: { checked: true }, toDisk: { checked: true }, conc: { value: '3' }, cancel: { hidden: true }, reveal: { hidden: true }, start: { disabled: true } }).map(
+    Object.entries({ toMp4: { checked: true }, toDisk: { checked: true }, conc: { value: '3' }, concAdjust: { hidden: true }, cancel: { hidden: true }, reveal: { hidden: true }, start: { disabled: true } }).map(
       ([id, props]) => ['#' + id, Object.assign(fakeElement(), props)]
     )
   );
@@ -367,6 +379,69 @@ test('cancelling a download discards the file; leaving the page asks first only 
   assert.match(logText($), /partial file was discarded/);
   assert.deepEqual(calls.downloads, []);
   assert.equal(leave(), false);
+});
+
+test('HLS: − and + change the number of parallel requests mid-download; the bytes stay in order', async () => {
+  const { calls, $ } = await openPage({ url: `${base}/slow.m3u8` });
+  $('conc').value = '1';
+  peak = 0;
+  $('start').onclick();
+  await waitFor(() => inFlight === 1);
+  assert.equal($('concAdjust').hidden, false, 'the buttons show while downloading');
+  assert.equal($('conc').disabled, true, 'the field itself stays locked');
+  assert.equal($('concDown').disabled, true, 'already at 1');
+  assert.equal($('concUp').disabled, false);
+
+  $('concUp').onclick();
+  $('concUp').onclick();
+  assert.equal($('conc').value, '3');
+  assert.ok(await waitFor(() => inFlight === 3), 'two more requests start right away');
+
+  $('concDown').onclick();
+  $('concDown').onclick();
+  assert.equal($('concDown').disabled, true);
+  await waitFor(() => inFlight <= 1); // the requests already running finish
+  peak = inFlight;
+  assert.ok(await waitFor(() => /complete/.test($('stats').textContent)), 'download completes');
+  assert.equal(peak, 1, 'back to one request at a time');
+  sameBytes(calls.downloads[0].bytes, Buffer.concat(SLOW));
+  assert.equal($('concAdjust').hidden, true, 'the buttons go away afterwards');
+});
+
+test('HLS fMP4: a + pressed while the init segment loads counts when the segments start', async () => {
+  const { calls, $ } = await openPage({ url: `${base}/slowinit.m3u8` });
+  $('conc').value = '1';
+  peak = 0;
+  $('start').onclick();
+  assert.ok(await waitFor(() => hits.get('/slowinit.mp4') === 1), 'the init segment is on its way');
+  assert.equal(inFlight, 0);
+  $('concUp').onclick();
+  $('concUp').onclick();
+  assert.ok(await waitFor(() => /complete/.test($('stats').textContent)), 'download completes');
+  assert.equal(peak, 3);
+  sameBytes(calls.downloads[0].bytes, Buffer.concat([INIT[0], ...SLOW]));
+});
+
+test('MP4 in one request: − and + are disabled, and their tooltip says why', async () => {
+  const { $ } = await openPage({ kind: 'file', url: `${base}/hang.mp4` });
+  $('conc').value = '1';
+  $('start').onclick();
+  await waitFor(() => $('cancel').hidden === false);
+  for (const id of ['concDown', 'concUp']) {
+    assert.equal($(id).disabled, true, `${id} is disabled`);
+    assert.match($(id).title, /one request.*2 or more/);
+  }
+  $('cancel').onclick();
+  await waitFor(() => $('stats').textContent === 'Cancelled');
+
+  // Started with more than one request, the buttons work (the first part is still on its way).
+  $('conc').value = '3';
+  $('start').onclick();
+  await waitFor(() => $('cancel').hidden === false);
+  assert.equal($('concUp').disabled, false);
+  assert.equal($('concUp').title, 'One more request');
+  $('cancel').onclick();
+  await waitFor(() => $('stats').textContent === 'Cancelled');
 });
 
 // --- After a download -------------------------------------------------------

@@ -32,7 +32,7 @@ Each stream appears with its title, best resolution, length, estimated size and 
 
 Files the page plays in a `<video>` element appear with their exact size (from the response headers). **Download** opens the download page, named after the page title. It fetches the file with the page's Referer, so servers that refuse downloads from other sites (hotlink protection) still work.
 
-If the server supports byte ranges, the file is fetched as 4 MB parts over several connections at once (**Parallel requests**, 3 by default; set it to 1 for a single request). Each part must come back as exactly the bytes asked for, and `If-Range` makes the download fail rather than mix two versions if the file changes on the server midway. Keep the tab open until the download finishes.
+If the server supports byte ranges, the file is fetched as 4 MB parts over several connections at once (**Parallel requests**, 3 by default; set it to 1 for a single request). While a download runs, the **−** and **+** buttons next to Parallel requests change the number of connections, for example when each one turns out slower than expected. A file started with 1 request (or from a server without byte ranges) is one stream and can't be split midway, so the buttons are disabled for it. Each part must come back as exactly the bytes asked for, and `If-Range` makes the download fail rather than mix two versions if the file changes on the server midway. Keep the tab open until the download finishes.
 
 ### Incognito
 
@@ -66,7 +66,7 @@ Runs Node's built-in test runner (Node 20+, no dependencies, no network):
 - `tests/remux.test.mjs`: checks the MP4 tables the converter writes for a synthetic MPEG-TS stream (including frames split across packets and B-frames with negative composition offsets)
 - `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, Referers and the probe header rule, the probe queue (focused tab first, time limits), error messages, MP4 detection, the badge, clearing, and state restored after a service-worker restart
 - `tests/popup.test.mjs`: runs the popup with a stand-in DOM and Chrome APIs, checking what each card shows (facts, errors, DRM, hidden quality playlists) and what Download, Copy ffmpeg and Clear do
-- `tests/download.test.mjs`: runs the download page against a local HTTP server, checking the saved bytes for MP4 files (one request, parallel byte ranges with `If-Range`, servers without ranges, files that change midway) and HLS streams (AES-128, fMP4 init segments, byte ranges, retries, TS → MP4, quality and audio choice), plus saving to disk, naming, cancelling, failures and the page state after a download
+- `tests/download.test.mjs`: runs the download page against a local HTTP server, checking the saved bytes for MP4 files (one request, parallel byte ranges with `If-Range`, servers without ranges, files that change midway) and HLS streams (AES-128, fMP4 init segments, byte ranges, retries, TS → MP4, quality and audio choice), plus changing the number of parallel requests mid-download, saving to disk, naming, cancelling, failures and the page state after a download
 - `tests/fixtures/mpegts.mjs`: builds the synthetic MPEG-TS streams and reads MP4 boxes, for the remux and download page tests
 - `tests/fixtures/vm.mjs`: loads the extension scripts into a VM and provides the stand-in DOM and polling helpers the other tests share
 

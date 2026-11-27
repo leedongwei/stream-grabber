@@ -167,15 +167,48 @@ function memorySink(filename) {
 // ---------------------------------------------------------------------------
 // Segment download
 // ---------------------------------------------------------------------------
-const concurrency = () => Math.max(1, Math.min(16, Number($('#conc').value) || 3));
+const MAX_CONC = 16;
+const concurrency = () => Math.max(1, Math.min(MAX_CONC, Number($('#conc').value) || 3));
 
-// Also used for one MP4 split into byte ranges: `maxAhead` caps how many pieces are
+let activePool = null; // { resize(n) } of the segments or parts being fetched right now
+let singleRequest = ''; // why the running download can't change its number of requests, if it can't
+
+// The − and + buttons: change the number of parallel requests mid-download. The
+// field keeps the number, so a later step (the separate audio) starts with it too.
+function changeWorkers(delta) {
+  const n = Math.max(1, Math.min(MAX_CONC, concurrency() + delta));
+  $('#conc').value = String(n);
+  activePool?.resize(n);
+  updateWorkerButtons();
+}
+
+function updateWorkerButtons() {
+  const n = concurrency();
+  for (const [id, atLimit, tip] of [
+    ['concDown', n <= 1, 'One request fewer'],
+    ['concUp', n >= MAX_CONC, 'One more request'],
+  ]) {
+    $('#' + id).disabled = !!singleRequest || atLimit;
+    $('#' + id).title = singleRequest || tip;
+  }
+  $('#concAdjust').title = singleRequest;
+}
+
+// This download is one streamed request, which can't be split up midway.
+function lockWorkers(reason) {
+  singleRequest = reason;
+  updateWorkerButtons();
+}
+
+// Also used for one MP4 split into byte ranges. A pool of workers each fetch the
+// next unclaimed piece; `aheadPerWorker` caps how many pieces per worker are
 // fetched ahead of the writer, and `describe` words the progress line.
-async function downloadMedia(media, writer, label, signal, first, { maxAhead, describe } = {}) {
+async function downloadMedia(media, writer, label, signal, first, { aheadPerWorker = 8, describe } = {}) {
   const segs = media.segments;
   const total = segs.length;
-  const conc = concurrency();
-  maxAhead ??= conc * 8;
+  let target; // workers wanted: read from the field when they start, then changed by − and +
+  let workers = 0; // workers running
+  const running = [];
   describe ??= (done, total) => `${label}: ${done}/${total} segments`;
   const getKey = keyLoader(signal);
   const maps = new Map();
@@ -225,22 +258,46 @@ async function downloadMedia(media, writer, label, signal, first, { maxAhead, de
     store(0, first);
   }
 
+  // `workers` changes synchronously as a worker starts and stops, so when the pool
+  // shrinks, exactly the surplus workers stop (each after its current piece).
   async function worker() {
-    while (next < total) {
-      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-      if (writeError) throw writeError;
-      // Don't run too far ahead of the writer (keeps memory bounded).
-      if (next - written > maxAhead) {
-        await sleep(50);
-        continue;
+    workers++;
+    try {
+      while (next < total) {
+        if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        if (writeError) throw writeError;
+        if (workers > target) return;
+        // Don't run too far ahead of the writer (keeps memory bounded).
+        if (next - written > target * aheadPerWorker) {
+          await sleep(50);
+          continue;
+        }
+        const i = next++;
+        store(i, await segmentData(segs[i], getKey, signal));
       }
-      const i = next++;
-      store(i, await segmentData(segs[i], getKey, signal));
+    } finally {
+      workers--;
     }
   }
+  const spawn = () => {
+    while (workers < Math.min(target, total - next)) running.push(worker());
+  };
 
   progress();
-  await Promise.all(Array.from({ length: Math.min(conc, total) }, worker));
+  target = concurrency(); // after the init segments, so a click while they load counts
+  activePool = {
+    resize(n) {
+      target = n;
+      spawn();
+    },
+  };
+  try {
+    spawn();
+    // Workers added mid-download join `running`, so wait until no batch is left.
+    while (running.length) await Promise.all(running.splice(0));
+  } finally {
+    activePool = null;
+  }
   await writeChain;
   if (writeError) throw writeError;
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -254,7 +311,10 @@ const CHUNK = 4 * 1024 * 1024;
 // segments); otherwise it's streamed in one request.
 async function downloadFile(url, writer, signal) {
   const conc = concurrency();
-  if (conc === 1) return streamFile(await fetchFile(url, signal), writer);
+  if (conc === 1) {
+    lockWorkers('This file is downloading in one request, which can\'t be split up midway. To change the number of requests during a download, start it with Parallel requests set to 2 or more.');
+    return streamFile(await fetchFile(url, signal), writer);
+  }
 
   // Probe with the first chunk: a 206 with the full size means ranges work.
   const res = await fetchFile(url, signal, { Range: rangeHeader({ offset: 0, length: CHUNK }) });
@@ -264,9 +324,11 @@ async function downloadFile(url, writer, signal) {
       // Partial reply without a usable size: start over with a plain request.
       res.body?.cancel().catch(() => {});
       log('Server did not report the file size; downloading in one request.', 'warn');
+      lockWorkers("The server didn't report the file size, so this file is downloading in one request, which can't be split up.");
       return streamFile(await fetchFile(url, signal), writer);
     }
     log("Server doesn't support partial downloads; downloading in one request.", 'warn');
+    lockWorkers("The server doesn't support partial downloads, so this file can only download in one request.");
     return streamFile(res, writer); // a 200 is already the whole file
   }
 
@@ -278,9 +340,9 @@ async function downloadFile(url, writer, signal) {
   const ifRange = etag && !etag.startsWith('W/') ? etag : res.headers.get('last-modified');
   const fetchOpts = { exact: true, ifRange };
   const segments = byteChunks(size, CHUNK).map((range) => ({ url, range, fetchOpts }));
-  if (segments.length > 1) log(`Downloading in ${segments.length} parts, ${Math.min(conc, segments.length - 1)} at a time.`);
+  if (segments.length > 1) log(`Downloading in ${segments.length} parts, ${Math.min(concurrency(), segments.length - 1)} at a time.`);
   await downloadMedia({ segments }, writer, 'File', signal, first, {
-    maxAhead: conc * 4, // at most about (conc × 5) × 4 MB held in memory
+    aheadPerWorker: 4, // at most about (requests × 5) × 4 MB held in memory
     describe: (done, total, bytes) => `File: ${Math.floor((bytes / size) * 100)}%`,
   });
 }
@@ -476,6 +538,10 @@ function setBusy(busy) {
   }
   if (!busy && !finished) $('#start').disabled = false;
   $('#cancel').hidden = !busy || finished;
+  // The − and + buttons show only while downloading; the field shows the number in full colour.
+  $('#concAdjust').hidden = !busy;
+  $('#conc').classList[busy ? 'add' : 'remove']('live');
+  if (busy) lockWorkers('');
   $('#cancel').disabled = false;
   $('#reveal').hidden = busy || !finished;
   if (busy) {
@@ -612,6 +678,8 @@ function initFile() {
     if (savedDownloadId != null) chrome.downloads.show(savedDownloadId);
     else chrome.downloads.showDefaultFolder();
   };
+  $('#concDown').onclick = () => changeWorkers(-1);
+  $('#concUp').onclick = () => changeWorkers(1);
   $('#cancel').onclick = () => {
     $('#cancel').disabled = true;
     $('#stats').textContent = 'Cancelling…';
