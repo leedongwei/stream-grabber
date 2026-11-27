@@ -1,4 +1,4 @@
-/* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, measureSize, summarize, nameFromUrl, safeName, withExt,
+/* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, parseContentRange, byteChunks, measureSize, summarize, nameFromUrl, safeName, withExt,
    fmtBytes, fmtDur, fmtSize, shortError, setRefererRule, removeRule, checkRemuxable, createMp4Writer */
 // Two modes: an HLS stream (kind=hls, default) or a single MP4 file (kind=file,
 // used when the server refused Chrome's direct download, e.g. hotlink protection).
@@ -45,23 +45,32 @@ addEventListener('pagehide', () => ruleId != null && removeRule(ruleId));
 // ---------------------------------------------------------------------------
 // Every attempt has its own time limit, so a server that never answers can't
 // stall the page. Playlists get a short limit and few retries; segments more.
-async function fetchBytes(url, range, signal, { timeout = 30000, attempts = 5 } = {}) {
+// `exact` (chunks of one file): the reply must be a 206 for exactly the requested
+// bytes. Anything else means the server stopped honoring ranges, or — with `ifRange`
+// — the file changed, so the download fails instead of splicing mismatched bytes.
+async function fetchBytes(url, range, signal, { timeout = 30000, attempts = 5, exact = false, ifRange = null } = {}) {
   for (let attempt = 1; ; attempt++) {
     try {
       const headers = {};
       const rh = rangeHeader(range);
       if (rh) headers.Range = rh;
+      if (rh && ifRange) headers['If-Range'] = ifRange;
       const limit = AbortSignal.timeout(timeout);
       const res = await fetch(url, { headers, credentials: 'include', signal: signal ? AbortSignal.any([signal, limit]) : limit });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (exact && (res.status !== 206 || parseContentRange(res.headers.get('content-range'))?.start !== range.offset)) {
+        res.body?.cancel().catch(() => {});
+        throw Object.assign(new Error('The server stopped sending the requested parts of the file (or the file changed). Try again with Parallel requests set to 1.'), { fatal: true });
+      }
       let data = new Uint8Array(await res.arrayBuffer());
+      if (exact && data.byteLength !== range.length) throw new Error(`Got ${data.byteLength} bytes, expected ${range.length}`);
       // Server ignored the Range header and sent the whole file.
       if (range && res.status === 200 && data.byteLength > range.length) {
         data = data.subarray(range.offset, range.offset + range.length);
       }
       return data;
     } catch (e) {
-      if (signal?.aborted || attempt >= attempts) throw e;
+      if (signal?.aborted || e.fatal || attempt >= attempts) throw e;
       log(`Retry ${attempt} for ${url.split('?')[0].split('/').pop()}: ${shortError(e)}`, 'warn');
       await sleep(600 * attempt);
     }
@@ -82,7 +91,7 @@ function keyLoader(signal) {
 }
 
 async function segmentData(seg, getKey, signal) {
-  const data = await fetchBytes(seg.url, seg.range, signal);
+  const data = await fetchBytes(seg.url, seg.range, signal, seg.fetchOpts);
   if (seg.key?.method !== 'AES-128') return data;
   const key = await getKey(seg.key.url);
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivFor(seg.key, seg.seq) }, key, data));
@@ -159,10 +168,16 @@ function memorySink(filename) {
 // ---------------------------------------------------------------------------
 // Segment download
 // ---------------------------------------------------------------------------
-async function downloadMedia(media, writer, label, signal, first) {
+const concurrency = () => Math.max(1, Math.min(16, Number($('#conc').value) || 3));
+
+// Also used for one MP4 split into byte ranges: `maxAhead` caps how many pieces are
+// fetched ahead of the writer, and `describe` words the progress line.
+async function downloadMedia(media, writer, label, signal, first, { maxAhead, describe } = {}) {
   const segs = media.segments;
   const total = segs.length;
-  const conc = Math.max(1, Math.min(16, Number($('#conc').value) || 3));
+  const conc = concurrency();
+  maxAhead ??= conc * 8;
+  describe ??= (done, total) => `${label}: ${done}/${total} segments`;
   const getKey = keyLoader(signal);
   const maps = new Map();
   const results = new Array(total);
@@ -175,7 +190,7 @@ async function downloadMedia(media, writer, label, signal, first) {
   let writeError = null;
   const t0 = performance.now();
 
-  const progress = () => showProgress(done / total, `${label}: ${done}/${total} segments`, bytes, t0);
+  const progress = () => showProgress(done / total, describe(done, total, bytes), bytes, t0);
 
   async function flush() {
     while (written < total && results[written]) {
@@ -216,7 +231,7 @@ async function downloadMedia(media, writer, label, signal, first) {
       if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       if (writeError) throw writeError;
       // Don't run too far ahead of the writer (keeps memory bounded).
-      if (next - written > conc * 8) {
+      if (next - written > maxAhead) {
         await sleep(50);
         continue;
       }
@@ -233,10 +248,52 @@ async function downloadMedia(media, writer, label, signal, first) {
   await writer.close();
 }
 
-// A single file, streamed straight into the sink.
+const CHUNK = 4 * 1024 * 1024;
+
+// A single file. With Parallel requests > 1 and a server that supports byte ranges,
+// it's fetched as 4 MB chunks in parallel (through the same ordered writer as HLS
+// segments); otherwise it's streamed in one request.
 async function downloadFile(url, writer, signal) {
-  const res = await fetch(url, { credentials: 'include', signal });
+  const conc = concurrency();
+  if (conc === 1) return streamFile(await fetchFile(url, signal), writer);
+
+  // Probe with the first chunk: a 206 with the full size means ranges work.
+  const res = await fetchFile(url, signal, { Range: rangeHeader({ offset: 0, length: CHUNK }) });
+  const cr = parseContentRange(res.headers.get('content-range'));
+  if (res.status !== 206 || !cr || cr.start !== 0 || !cr.total) {
+    if (res.status === 206) {
+      // Partial reply without a usable size: start over with a plain request.
+      res.body?.cancel().catch(() => {});
+      log('Server did not report the file size; downloading in one request.', 'warn');
+      return streamFile(await fetchFile(url, signal), writer);
+    }
+    log("Server doesn't support partial downloads; downloading in one request.", 'warn');
+    return streamFile(res, writer); // a 200 is already the whole file
+  }
+
+  const size = cr.total;
+  const first = new Uint8Array(await res.arrayBuffer());
+  if (first.byteLength !== Math.min(CHUNK, size)) throw new Error(`Got ${first.byteLength} bytes, expected ${Math.min(CHUNK, size)}`);
+  // If-Range needs a strong ETag or a Last-Modified date; weak ETags are ignored.
+  const etag = res.headers.get('etag');
+  const ifRange = etag && !etag.startsWith('W/') ? etag : res.headers.get('last-modified');
+  const fetchOpts = { exact: true, ifRange };
+  const segments = byteChunks(size, CHUNK).map((range) => ({ url, range, fetchOpts }));
+  if (segments.length > 1) log(`Downloading in ${segments.length} parts, ${Math.min(conc, segments.length - 1)} at a time.`);
+  await downloadMedia({ segments }, writer, 'File', signal, first, {
+    maxAhead: conc * 4, // at most about (conc × 5) × 4 MB held in memory
+    describe: (done, total, bytes) => `File: ${Math.floor((bytes / size) * 100)}%`,
+  });
+}
+
+async function fetchFile(url, signal, headers = {}) {
+  const res = await fetch(url, { headers, credentials: 'include', signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
+// Streams one response body into the sink.
+async function streamFile(res, writer) {
   const total = Number(res.headers.get('content-length')) || Number(params.get('size')) || 0;
   const reader = res.body.getReader();
   const t0 = performance.now();

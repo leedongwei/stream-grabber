@@ -108,6 +108,19 @@ function rangeHeader(r) {
   return r ? `bytes=${r.offset}-${r.offset + r.length - 1}` : null;
 }
 
+// "bytes 0-99/1234" → { start: 0, end: 99, total: 1234 }; total is null for "/*". null if unparsable.
+function parseContentRange(h) {
+  const m = /^\s*bytes\s+(\d+)-(\d+)\/(\d+|\*)\s*$/i.exec(h || '');
+  return m ? { start: Number(m[1]), end: Number(m[2]), total: m[3] === '*' ? null : Number(m[3]) } : null;
+}
+
+// Splits a file of `total` bytes into consecutive ranges of at most `size` bytes.
+function byteChunks(total, size) {
+  const out = [];
+  for (let offset = 0; offset < total; offset += size) out.push({ offset, length: Math.min(size, total - offset) });
+  return out;
+}
+
 function ivFor(key, seq) {
   const iv = new Uint8Array(16);
   if (key.iv) {

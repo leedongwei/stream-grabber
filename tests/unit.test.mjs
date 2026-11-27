@@ -9,8 +9,8 @@ import vm from 'node:vm';
 const ctx = vm.createContext({ URL, TextDecoder, DataView, Uint8Array, Math, Number, String, Map, Set });
 for (const f of ['util.js', 'hls.js']) vm.runInContext(readFileSync(new URL(`../${f}`, import.meta.url), 'utf8'), ctx);
 // Top-level const/let aren't properties of the context's global object, so read every name by evaluating it.
-const names = 'parseM3U8 ivFor guessExt summarize exactSize bandwidthSize bitrateTagSize nameFromUrl safeName withExt shortUrl stripQuery fmtBytes fmtDur fmtSize shortError';
-const { parseM3U8, ivFor, guessExt, summarize, exactSize, bandwidthSize, bitrateTagSize } = vm.runInContext(`({ ${names.split(' ').join(', ')} })`, ctx);
+const names = 'parseM3U8 ivFor guessExt summarize exactSize bandwidthSize bitrateTagSize parseContentRange byteChunks nameFromUrl safeName withExt shortUrl stripQuery fmtBytes fmtDur fmtSize shortError';
+const { parseM3U8, ivFor, guessExt, summarize, exactSize, bandwidthSize, bitrateTagSize, parseContentRange, byteChunks } = vm.runInContext(`({ ${names.split(' ').join(', ')} })`, ctx);
 // Values built inside the VM have its own prototypes; compare them as plain data.
 const plain = (x) => JSON.parse(JSON.stringify(x));
 const { nameFromUrl, safeName, withExt, shortUrl, stripQuery, fmtBytes, fmtDur, fmtSize, shortError } = vm.runInContext(`({ ${names.split(' ').join(', ')} })`, ctx);
@@ -104,4 +104,17 @@ test('withExt adds the extension only when it is missing', () => {
   assert.equal(withExt('clip.MP4', 'mp4'), 'clip.MP4');
   assert.equal(withExt('clip.ts', 'mp4'), 'clip.ts.mp4');
   assert.equal(withExt('my.show', 'm4a'), 'my.show.m4a');
+});
+
+test('parseContentRange: start, end and total; "*" total; junk', () => {
+  assert.deepEqual(plain(parseContentRange('bytes 0-4194303/10000000')), { start: 0, end: 4194303, total: 10000000 });
+  assert.deepEqual(plain(parseContentRange('Bytes 5-9/*')), { start: 5, end: 9, total: null });
+  assert.equal(parseContentRange('bytes */1234'), null);
+  assert.equal(parseContentRange(null), null);
+});
+
+test('byteChunks: covers the file exactly, last chunk shorter', () => {
+  assert.deepEqual(plain(byteChunks(10, 4)), [{ offset: 0, length: 4 }, { offset: 4, length: 4 }, { offset: 8, length: 2 }]);
+  assert.deepEqual(plain(byteChunks(8, 4)), [{ offset: 0, length: 4 }, { offset: 4, length: 4 }]);
+  assert.deepEqual(plain(byteChunks(3, 4)), [{ offset: 0, length: 3 }]);
 });

@@ -32,7 +32,7 @@ Each stream appears with its title, best resolution, length, estimated size and 
 
 Files the page plays in a `<video>` element appear with their exact size (from the response headers). **Download** saves them with Chrome's own downloader, named after the page title.
 
-Some servers refuse downloads that don't come from their own page (hotlink protection). Chrome won't add the page's Referer to its own downloads, so when the server refuses, the extension removes the failed entry and opens the download page instead. That page fetches the file with the page's Referer and saves it, with progress and Cancel.
+Some servers refuse downloads that don't come from their own page (hotlink protection). Chrome won't add the page's Referer to its own downloads, so when the server refuses, the extension removes the failed entry and opens the download page instead. That page fetches the file with the page's Referer and saves it, with progress and Cancel. If the server supports byte ranges, the file is fetched as 4 MB parts over several connections at once (**Parallel requests**, 3 by default; set it to 1 for a single request). Each part must come back as exactly the bytes asked for, and `If-Range` makes the download fail rather than mix two versions if the file changes on the server midway.
 
 ### Incognito
 
@@ -49,7 +49,7 @@ MP4 segments that players fetch with JavaScript (HLS/DASH through Media Source E
 | `remux.js` | TS → MP4 converter with no dependencies: reads the TS packets, splits video into H.264 frames and audio into AAC frames, then writes a regular MP4 (`moov` at the end) |
 | `util.js` | Shared by every context: file-name guessing, URL helpers, formatting, short error messages, the Referer header rule |
 | `dom.js` | `$` and `el()` helpers for the popup and download page |
-| `download.*` | Download page. HLS: parallel segment fetching with retries and time limits, AES-128 decryption, MP4 conversion. File mode: streams one MP4 with the page's Referer. Both write to disk or memory. |
+| `download.*` | Download page. HLS: parallel segment fetching with retries and time limits, AES-128 decryption, MP4 conversion. File mode: fetches one MP4 with the page's Referer, in parallel byte ranges when the server supports them. Both write to disk or memory. |
 | `popup.*` | List of detected streams |
 
 Requests go out with the page's original Referer/Origin (set with `declarativeNetRequest` session rules), since many CDNs require it.
