@@ -62,10 +62,13 @@ npm test
 
 Runs Node's built-in test runner (Node 20+, no dependencies, no network):
 
-- `tests/unit.test.mjs`: playlist parsing, size estimates, names, URL and error helpers
-- `tests/remux.test.mjs`: builds a synthetic MPEG-TS stream (including frames split across packets and B-frames with negative composition offsets) and checks the MP4 tables the converter writes
-- `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, the check queue, time limits, error messages and MP4 detection
-- `tests/popup.test.mjs`: runs the popup with a stand-in DOM and Chrome APIs, checking that an MP4's Download button opens the download page (with the URL, Referer, title and size) instead of Chrome's downloader
+- `tests/unit.test.mjs`: playlist parsing (keys, maps, byte ranges, titles), AES IVs, size estimates, names, formatting, URL and error helpers
+- `tests/remux.test.mjs`: checks the MP4 tables the converter writes for a synthetic MPEG-TS stream (including frames split across packets and B-frames with negative composition offsets)
+- `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, Referers and the probe header rule, the probe queue (focused tab first, time limits), error messages, MP4 detection, the badge, clearing, and state restored after a service-worker restart
+- `tests/popup.test.mjs`: runs the popup with a stand-in DOM and Chrome APIs, checking what each card shows (facts, errors, DRM, hidden quality playlists) and what Download, Copy ffmpeg and Clear do
+- `tests/download.test.mjs`: runs the download page against a local HTTP server, checking the saved bytes for MP4 files (one request, parallel byte ranges with `If-Range`, servers without ranges, files that change midway) and HLS streams (AES-128, fMP4 init segments, byte ranges, retries, TS → MP4, quality and audio choice), plus saving to disk, naming, cancelling, failures and the page state after a download
+- `tests/fixtures/mpegts.mjs`: builds the synthetic MPEG-TS streams and reads MP4 boxes, for the remux and download page tests
+- `tests/fixtures/vm.mjs`: loads the extension scripts into a VM and provides the stand-in DOM and polling helpers the other tests share
 
 ## Limitations
 
