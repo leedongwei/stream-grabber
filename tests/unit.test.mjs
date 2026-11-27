@@ -9,11 +9,11 @@ import vm from 'node:vm';
 const ctx = vm.createContext({ URL, TextDecoder, DataView, Uint8Array, Math, Number, String, Map, Set });
 for (const f of ['util.js', 'hls.js']) vm.runInContext(readFileSync(new URL(`../${f}`, import.meta.url), 'utf8'), ctx);
 // Top-level const/let aren't properties of the context's global object, so read every name by evaluating it.
-const names = 'parseM3U8 ivFor guessExt summarize exactSize bandwidthSize bitrateTagSize nameFromUrl safeName shortUrl stripQuery fmtBytes fmtDur fmtSize shortError';
+const names = 'parseM3U8 ivFor guessExt summarize exactSize bandwidthSize bitrateTagSize nameFromUrl safeName withExt shortUrl stripQuery fmtBytes fmtDur fmtSize shortError';
 const { parseM3U8, ivFor, guessExt, summarize, exactSize, bandwidthSize, bitrateTagSize } = vm.runInContext(`({ ${names.split(' ').join(', ')} })`, ctx);
 // Values built inside the VM have its own prototypes; compare them as plain data.
 const plain = (x) => JSON.parse(JSON.stringify(x));
-const { nameFromUrl, safeName, shortUrl, stripQuery, fmtBytes, fmtDur, fmtSize, shortError } = vm.runInContext(`({ ${names.split(' ').join(', ')} })`, ctx);
+const { nameFromUrl, safeName, withExt, shortUrl, stripQuery, fmtBytes, fmtDur, fmtSize, shortError } = vm.runInContext(`({ ${names.split(' ').join(', ')} })`, ctx);
 
 test('master playlist: variants sorted by bandwidth, audio renditions, session title', () => {
   const m = parseM3U8(
@@ -96,4 +96,12 @@ test('short errors', () => {
   assert.equal(shortError(new Error('HTTP 403')), 'HTTP 403');
   assert.equal(shortError(new Error('Not an M3U8 playlist')), 'Not a playlist');
   assert.equal(shortError(new TypeError('Failed to fetch')), 'Network error');
+});
+
+test('withExt adds the extension only when it is missing', () => {
+  assert.equal(withExt('clip', 'mp4'), 'clip.mp4');
+  assert.equal(withExt('clip.mp4', 'mp4'), 'clip.mp4');
+  assert.equal(withExt('clip.MP4', 'mp4'), 'clip.MP4');
+  assert.equal(withExt('clip.ts', 'mp4'), 'clip.ts.mp4');
+  assert.equal(withExt('my.show', 'm4a'), 'my.show.m4a');
 });

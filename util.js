@@ -38,6 +38,9 @@ function nameFromUrl(url) {
 const safeName = (n) =>
   (n || 'video').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150) || 'video';
 
+// `name` with `.ext` on the end, unless it already ends that way (any case).
+const withExt = (name, ext) => (name.toLowerCase().endsWith('.' + ext.toLowerCase()) ? name : `${name}.${ext}`);
+
 // --- URLs -----------------------------------------------------------------
 
 // URL without query string or fragment, for matching the same resource.
@@ -123,5 +126,5 @@ const downloadPageUrl = (params) => chrome.runtime.getURL('download.html') + '?'
 const removeRule = (id) => chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }).catch(() => {});
 
 if (typeof module !== 'undefined') {
-  module.exports = { isMeaningfulName, nameFromUrl, safeName, stripQuery, shortUrl, fmtBytes, fmtDur, fmtSize, shortError };
+  module.exports = { isMeaningfulName, nameFromUrl, safeName, withExt, stripQuery, shortUrl, fmtBytes, fmtDur, fmtSize, shortError };
 }

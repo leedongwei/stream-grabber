@@ -1,4 +1,4 @@
-/* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, measureSize, summarize, nameFromUrl, safeName,
+/* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, measureSize, summarize, nameFromUrl, safeName, withExt,
    fmtBytes, fmtDur, fmtSize, shortError, setRefererRule, removeRule, checkRemuxable, createMp4Writer */
 // Two modes: an HLS stream (kind=hls, default) or a single MP4 file (kind=file,
 // used when the server refused Chrome's direct download, e.g. hotlink protection).
@@ -98,8 +98,24 @@ async function remuxCheck(media) {
 // ---------------------------------------------------------------------------
 // Output sinks
 // ---------------------------------------------------------------------------
+const MIME = { mp4: 'video/mp4', m4a: 'audio/mp4', ts: 'video/mp2t', aac: 'audio/aac', mp3: 'audio/mpeg', ac3: 'audio/ac3', ec3: 'audio/eac3', webm: 'video/webm' };
+
 async function diskSink(filename, ext) {
-  const handle = await showSaveFilePicker({ suggestedName: filename, types: [{ description: 'Video', accept: { 'application/octet-stream': ['.' + ext] } }] });
+  // Offering only this file type (no "All files") makes the dialog keep the extension.
+  const handle = await showSaveFilePicker({
+    suggestedName: filename,
+    excludeAcceptAllOption: true,
+    types: [{ description: ext.toUpperCase() + ' file', accept: { [MIME[ext] || 'application/octet-stream']: ['.' + ext] } }],
+  });
+  // If the extension was removed anyway, put it back before writing anything.
+  const wanted = withExt(handle.name, ext);
+  if (wanted !== handle.name) {
+    try {
+      await handle.move(wanted);
+    } catch (e) {
+      log(`Couldn't add .${ext} to "${handle.name}" (${shortError(e)}). Rename the file after it downloads.`, 'err');
+    }
+  }
   const w = await handle.createWritable();
   return {
     label: handle.name,
@@ -382,7 +398,7 @@ async function openOutput(media, remuxResult, baseName, audio, useDisk) {
   const remux = native === 'ts' && remuxResult?.ok && $('#toMp4').checked;
   let ext = remux ? 'mp4' : native;
   if (audio && ext === 'mp4') ext = 'm4a';
-  const filename = `${baseName}.${ext}`;
+  const filename = withExt(baseName, ext);
   const sink = useDisk ? await diskSink(filename, ext) : memorySink(filename);
   return { writer: remux ? createMp4Writer(sink) : sink, filename: sink.label, remux };
 }
@@ -458,7 +474,7 @@ async function downloadHls(ctx) {
 }
 
 async function downloadMp4File(ctx) {
-  const filename = `${ctx.name}.mp4`;
+  const filename = withExt(ctx.name, 'mp4');
   const sink = ctx.useDisk ? await diskSink(filename, 'mp4') : memorySink(filename);
   ctx.out = { writer: sink, filename: sink.label };
   log(`Downloading → ${sink.label}`);
