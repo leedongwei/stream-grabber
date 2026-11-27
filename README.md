@@ -70,6 +70,8 @@ Runs Node's built-in test runner (Node 20+, no dependencies, no network):
 - `tests/fixtures/mpegts.mjs`: builds the synthetic MPEG-TS streams and reads MP4 boxes, for the remux and download page tests
 - `tests/fixtures/vm.mjs`: loads the extension scripts into a VM and provides the stand-in DOM and polling helpers the other tests share
 
+See `AGENTS.md` for how the tests are built and the rules for adding new ones.
+
 ## Limitations
 
 - DRM-protected streams (Widevine, FairPlay, SAMPLE-AES) can't be downloaded. The extension makes no attempt to bypass DRM or site protections.
