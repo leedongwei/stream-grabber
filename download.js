@@ -491,6 +491,16 @@ function setFavicon(emoji) {
   link.href = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">${emoji}</text></svg>`);
 }
 
+// Moves this tab to the far left of its window (Chrome keeps it after any pinned tabs).
+async function moveTabToFront() {
+  try {
+    const tab = await chrome.tabs.getCurrent();
+    if (tab && tab.index !== 0) await chrome.tabs.move(tab.id, { index: 0 });
+  } catch (e) {
+    log('Could not move the tab: ' + shortError(e), 'warn');
+  }
+}
+
 // Runs one download with the shared busy state, Cancel button and error reporting.
 // The task sets ctx.out once it has opened an output, so a failure can discard it.
 async function runDownload(task) {
@@ -523,6 +533,7 @@ async function downloadHls(ctx) {
   const remuxResult = await remux;
   const first = current.first; // read after the check finished, before anything can change it
   ctx.out = await openOutput(media, remuxResult, ctx.name, false, ctx.useDisk);
+  moveTabToFront();
   log(`Downloading video → ${ctx.out.filename}${ctx.out.remux ? ' (converting to MP4)' : ''}`);
   await downloadMedia(media, ctx.out.writer, 'Video', ctx.signal, first);
   log('Video done.', 'ok');
@@ -543,6 +554,7 @@ async function downloadMp4File(ctx) {
   const filename = withExt(ctx.name, 'mp4');
   const sink = ctx.useDisk ? await diskSink(filename, 'mp4') : memorySink(filename);
   ctx.out = { writer: sink, filename: sink.label };
+  moveTabToFront();
   log(`Downloading → ${sink.label}`);
   await downloadFile(sourceUrl, sink, ctx.signal);
   log('Done.', 'ok');
