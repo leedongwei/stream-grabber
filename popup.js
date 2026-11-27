@@ -60,14 +60,14 @@ function hlsCard(it) {
   });
 }
 
-// A plain MP4 file: Chrome downloads it directly, no conversion needed.
+// A plain MP4 file: the download page fetches it with the page's Referer, in
+// parallel byte ranges when the server supports them.
 function fileCard(it) {
-  const download = async (e) => {
-    e.target.disabled = true;
-    const res = await chrome.runtime.sendMessage({ cmd: 'downloadFile', tabId: tab.id, key: it.key, name: displayName(it) });
-    toast(res?.ok ? 'Download started' : `Download failed: ${res?.error || 'unknown error'}`);
-    e.target.disabled = false;
-  };
+  const download = () =>
+    chrome.tabs.create({
+      windowId: tab?.windowId,
+      url: downloadPageUrl({ kind: 'file', url: it.url, referer: it.referer || '', title: displayName(it), size: it.info?.size?.bytes || '' }),
+    });
   return card(it, {
     tag: 'MP4',
     facts: [sizeFact(it.info?.size)],

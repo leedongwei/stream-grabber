@@ -3,7 +3,7 @@
 Finds video on the current page and downloads it:
 
 - **HLS streams** (`.m3u8`) are downloaded segment by segment and saved as one file, by default an `.mp4`.
-- **MP4 files** played by the page's `<video>` element are downloaded directly.
+- **MP4 files** played by the page's `<video>` element are downloaded as-is, in parallel parts when the server allows it.
 
 ## Install
 
@@ -30,9 +30,9 @@ Each stream appears with its title, best resolution, length, estimated size and 
 
 ### MP4 files
 
-Files the page plays in a `<video>` element appear with their exact size (from the response headers). **Download** saves them with Chrome's own downloader, named after the page title.
+Files the page plays in a `<video>` element appear with their exact size (from the response headers). **Download** opens the download page, named after the page title. It fetches the file with the page's Referer, so servers that refuse downloads from other sites (hotlink protection) still work.
 
-Some servers refuse downloads that don't come from their own page (hotlink protection). Chrome won't add the page's Referer to its own downloads, so when the server refuses, the extension removes the failed entry and opens the download page instead. That page fetches the file with the page's Referer and saves it, with progress and Cancel. If the server supports byte ranges, the file is fetched as 4 MB parts over several connections at once (**Parallel requests**, 3 by default; set it to 1 for a single request). Each part must come back as exactly the bytes asked for, and `If-Range` makes the download fail rather than mix two versions if the file changes on the server midway.
+If the server supports byte ranges, the file is fetched as 4 MB parts over several connections at once (**Parallel requests**, 3 by default; set it to 1 for a single request). Each part must come back as exactly the bytes asked for, and `If-Range` makes the download fail rather than mix two versions if the file changes on the server midway. Keep the tab open until the download finishes.
 
 ### Incognito
 
@@ -44,7 +44,7 @@ MP4 segments that players fetch with JavaScript (HLS/DASH through Media Source E
 
 | File | Role |
 |---|---|
-| `background.js` | Service worker. Detects `.m3u8` and `<video>` MP4 traffic and remembers each request's Referer. Reads each playlist once (5 s limit) to get length, size, quality and title; downloads MP4 files with `chrome.downloads`. |
+| `background.js` | Service worker. Detects `.m3u8` and `<video>` MP4 traffic and remembers each request's Referer. Reads each playlist once (5 s limit) to get length, size, quality and title. |
 | `hls.js` | M3U8 parsing, AES-128 IVs, size estimation |
 | `remux.js` | TS → MP4 converter with no dependencies: reads the TS packets, splits video into H.264 frames and audio into AAC frames, then writes a regular MP4 (`moov` at the end) |
 | `util.js` | Shared by every context: file-name guessing, URL helpers, formatting, short error messages, the Referer header rule |
@@ -64,7 +64,8 @@ Runs Node's built-in test runner (Node 20+, no dependencies, no network):
 
 - `tests/unit.test.mjs`: playlist parsing, size estimates, names, URL and error helpers
 - `tests/remux.test.mjs`: builds a synthetic MPEG-TS stream (including frames split across packets and B-frames with negative composition offsets) and checks the MP4 tables the converter writes
-- `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, the check queue, time limits, error messages, MP4 detection and the download fallback
+- `tests/background.test.mjs`: runs the service worker with stand-in Chrome APIs against a local HTTP server, covering detection filters, the check queue, time limits, error messages and MP4 detection
+- `tests/popup.test.mjs`: runs the popup with a stand-in DOM and Chrome APIs, checking that an MP4's Download button opens the download page (with the URL, Referer, title and size) instead of Chrome's downloader
 
 ## Limitations
 

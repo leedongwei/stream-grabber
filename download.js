@@ -1,7 +1,6 @@
 /* global $, el, parseM3U8, ivFor, guessExt, mapId, rangeHeader, parseContentRange, byteChunks, measureSize, summarize, nameFromUrl, safeName, withExt,
    fmtBytes, fmtDur, fmtSize, shortError, setRefererRule, removeRule, checkRemuxable, createMp4Writer */
-// Two modes: an HLS stream (kind=hls, default) or a single MP4 file (kind=file,
-// used when the server refused Chrome's direct download, e.g. hotlink protection).
+// Two modes: an HLS stream (kind=hls, default) or a single MP4 file (kind=file).
 const params = new URLSearchParams(location.search);
 const kind = params.get('kind') === 'file' ? 'file' : 'hls';
 const sourceUrl = params.get('url');
@@ -576,8 +575,6 @@ function initFile() {
   $('#info').replaceChildren(el('div', { className: 'facts' }, span('MP4'), span(size ? fmtBytes(size) : 'size unknown')));
   $('#name').value = safeName(pageTitle || nameFromUrl(sourceUrl) || 'video');
   showName();
-  const reason = params.get('reason');
-  if (reason) log(`The server refused Chrome's direct download (${reason}), so it's downloaded here with the page's Referer.`, 'warn');
   $('#start').disabled = false;
 }
 
